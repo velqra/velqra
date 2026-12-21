@@ -1,0 +1,2 @@
+[functions.shiprocket-sync]
+verify_jwt = false

@@ -5,7 +5,7 @@ const {
   isAutoShiprocketSyncCandidate
 } = require('../utils/fulfillmentSync');
 
-test('automatically syncs active COD and verified online orders that have no Shiprocket order', () => {
+test('automatically syncs active COD and verified online orders with no Shiprocket order', () => {
   assert.equal(isAutoShiprocketSyncCandidate({
     payment_method: 'cod',
     status: 'Pending',
@@ -17,6 +17,7 @@ test('automatically syncs active COD and verified online orders that have no Shi
     shiprocket_status: 'not_configured'
   }, true), true);
   assert.equal(isAutoShiprocketSyncCandidate({
+    payment_method: 'cod',
     status: 'Pending',
     shiprocket_status: null
   }), true);
@@ -48,6 +49,18 @@ test('does not auto-create shipments for unverified or completed orders', () => 
     status: 'Confirmed',
     shiprocket_status: 'failed'
   }), false);
+  assert.equal(isAutoShiprocketSyncCandidate({
+    payment_method: 'cod',
+    status: 'Confirmed',
+    shiprocket_status: 'failed',
+    shiprocket_next_retry_at: '2026-12-07T12:00:00.000Z'
+  }, false, Date.parse('2026-12-07T12:01:00.000Z')), true);
+  assert.equal(isAutoShiprocketSyncCandidate({
+    payment_method: 'cod',
+    status: 'Confirmed',
+    shiprocket_status: 'failed',
+    shiprocket_next_retry_at: '2026-12-07T12:02:00.000Z'
+  }, false, Date.parse('2026-12-07T12:01:00.000Z')), false);
 });
 
 test('allows manual retry only for active and payment-eligible orders', () => {
@@ -71,4 +84,11 @@ test('allows manual retry only for active and payment-eligible orders', () => {
     status: 'Confirmed',
     shiprocket_status: 'failed'
   }), false);
+  assert.equal(isAdminShiprocketRetryCandidate({
+    payment_method: 'cod',
+    status: 'Confirmed',
+    shiprocket_status: 'created',
+    shiprocket_shipment_id: '654',
+    shiprocket_awb: null
+  }), true);
 });

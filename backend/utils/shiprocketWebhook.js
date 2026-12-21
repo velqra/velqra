@@ -26,6 +26,8 @@ const normalizeShiprocketWebhook = (payload) => {
     orderId,
     shiprocketOrderId,
     status,
+    statusId: String(payload.shipment_status_id || payload.current_status_id || '').trim().slice(0, 32),
+    timestamp: String(payload.current_timestamp || '').trim().slice(0, 64),
     awb: String(payload.awb || '').trim().slice(0, 100) || null,
     courier: String(payload.courier_name || '').trim().slice(0, 100) || null
   };
@@ -40,6 +42,18 @@ const mapShiprocketStatusToOrderStatus = (status) => {
   return null;
 };
 
+const getShiprocketWebhookEventId = (event) => crypto.createHash('sha256')
+  .update(JSON.stringify([
+    event.orderId,
+    event.shiprocketOrderId,
+    event.status,
+    event.statusId,
+    event.timestamp,
+    event.awb,
+    event.courier
+  ]))
+  .digest('hex');
+
 const canApplyShiprocketOrderStatus = (currentStatus, nextStatus) => {
   if (nextStatus === 'Shipped') {
     return ['Pending', 'Payment Verified', 'Confirmed', 'Shipped'].includes(currentStatus);
@@ -53,6 +67,7 @@ const canApplyShiprocketOrderStatus = (currentStatus, nextStatus) => {
 module.exports = {
   isValidShiprocketWebhookToken,
   normalizeShiprocketWebhook,
+  getShiprocketWebhookEventId,
   mapShiprocketStatusToOrderStatus,
   canApplyShiprocketOrderStatus
 };

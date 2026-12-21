@@ -29,10 +29,13 @@ const { calculateReturnRefund } = require('./utils/returnRefund');
 const {
   isValidShiprocketWebhookToken,
   normalizeShiprocketWebhook,
-  mapShiprocketStatusToOrderStatus,
-  canApplyShiprocketOrderStatus
+  getShiprocketWebhookEventId
 } = require('./utils/shiprocketWebhook');
-const { canDriverDeliverOrder, canDriverReceiveReturn } = require('./utils/delivery');
+const {
+  isDeliveryAssignableOrder,
+  canDriverDeliverOrder,
+  canDriverReceiveReturn
+} = require('./utils/delivery');
 const { getOrderStatusEmailRecipient, sendStatusEmail } = require('./utils/statusEmail');
 const { hasPayuPaymentConfirmation, isAdminOrderVisible } = require('./utils/orderVisibility');
 
@@ -876,9 +879,13 @@ const formatOrder = (order, includeAttribution = false) => {
     shiprocketTrackingStatus: order.shiprocket_tracking_status || null,
     shiprocketAwb: order.shiprocket_awb || null,
     shiprocketCourier: order.shiprocket_courier || null,
+    shiprocketTrackingUrl: order.shiprocket_tracking_url || null,
     deliveryPersonId: order.delivery_person_id || null,
     createdAt: order.created_at, updatedAt: order.updated_at
   };
+  if (includeAttribution) {
+    formattedOrder.shiprocketError = order.shiprocket_error || null;
+  }
   if (includeAttribution) {
     const firstTouch = sanitizeAttributionTouch(order.attribution?.firstTouch);
     const lastTouch = sanitizeAttributionTouch(order.attribution?.lastTouch);
@@ -899,91 +906,27 @@ const isShiprocketEligibleOrder = (order) => Boolean(order) &&
   !['Cancelled', 'Payment Failed'].includes(order.status) &&
   isOnlinePaymentVerified(order);
 
-const syncOrderToShiprocket = async (order, { retry = false } = {}) => {
+const syncOrderToShiprocket = async (order, { retry = false, force = false } = {}) => {
   if (!isShiprocketEligibleOrder(order)) return { status: 'not_eligible' };
-
-  const currentStatus = order.shiprocket_status || 'not_created';
-  if (currentStatus === 'created' || currentStatus === 'processing') {
-    return {
-      status: currentStatus,
-      orderId: order.shiprocket_order_id || null,
-      shipmentId: order.shiprocket_shipment_id || null
-    };
-  }
-  if (!retry && currentStatus !== 'not_created') return { status: currentStatus };
-
-  const hasShiprocketEmail = Boolean(String(process.env.SHIPROCKET_EMAIL || '').trim());
-  const hasShiprocketPassword = Boolean(String(process.env.SHIPROCKET_PASSWORD || ''));
-  if (!hasShiprocketEmail && !hasShiprocketPassword) {
-    const { error } = await supabase.from('orders').update({
-      shiprocket_status: 'not_configured',
-      shiprocket_error: 'Shiprocket credentials are not configured',
-      updated_at: new Date().toISOString()
-    }).eq('id', order.id);
-    if (error) console.error('Could not save Shiprocket configuration status:', error.message);
-    return { status: 'not_configured' };
-  }
-
-  let claim = supabase.from('orders').update({
-    shiprocket_status: 'processing',
-    shiprocket_error: null,
-    updated_at: new Date().toISOString()
-  }).eq('id', order.id);
-  claim = retry
-    ? claim.or('shiprocket_status.is.null,shiprocket_status.in.(not_created,not_configured,failed)')
-    : claim.or('shiprocket_status.is.null,shiprocket_status.eq.not_created');
-
-  const { data: claimedOrder, error: claimError } = await claim.select('id').maybeSingle();
-  if (claimError) {
-    console.error('Could not claim order for Shiprocket sync:', claimError.message);
-    return { status: 'failed' };
-  }
-  if (!claimedOrder) {
-    const { data: latestOrder, error: lookupError } = await supabase.from('orders')
-      .select('shiprocket_status, shiprocket_order_id, shiprocket_shipment_id')
-      .eq('id', order.id).maybeSingle();
-    if (lookupError) console.error('Could not read Shiprocket sync status:', lookupError.message);
-    return {
-      status: latestOrder?.shiprocket_status || currentStatus,
-      orderId: latestOrder?.shiprocket_order_id || null,
-      shipmentId: latestOrder?.shiprocket_shipment_id || null
-    };
-  }
-
   try {
-    const result = await createShiprocketOrder(order);
-    if (result.status === 'not_configured') {
-      const { error } = await supabase.from('orders').update({
-        shiprocket_status: 'not_configured',
-        shiprocket_error: 'Shiprocket credentials are not configured',
-        updated_at: new Date().toISOString()
-      }).eq('id', order.id);
-      if (error) console.error('Could not save Shiprocket configuration status:', error.message);
-      return result;
-    }
-
-    const { error } = await supabase.from('orders').update({
-      shiprocket_status: 'created',
-      shiprocket_order_id: result.orderId,
-      shiprocket_shipment_id: result.shipmentId,
-      shiprocket_error: null,
-      updated_at: new Date().toISOString()
-    }).eq('id', order.id);
-    if (error) {
-      console.error('Shiprocket accepted the order but its IDs could not be saved:', error.message);
-      return { status: 'processing', orderId: result.orderId, shipmentId: result.shipmentId };
-    }
-    return result;
+    return await createShiprocketOrder(order, { supabase, retry, force });
   } catch (error) {
     const errorMessage = getShiprocketErrorMessage(error);
-    const { error: saveError } = await supabase.from('orders').update({
-      shiprocket_status: 'failed',
-      shiprocket_error: errorMessage,
-      updated_at: new Date().toISOString()
-    }).eq('id', order.id);
-    if (saveError) console.error('Could not save Shiprocket failure status:', saveError.message);
-    console.error(`Shiprocket order sync failed for ${order.id}: ${errorMessage}`);
-    return { status: 'failed', error: errorMessage };
+    const { error: saveError } = await supabase.from('orders')
+      .update({
+        shiprocket_status: 'reconciliation_required',
+        shiprocket_error: errorMessage,
+        shiprocket_next_retry_at: new Date(Date.now() + 2 * 60_000).toISOString(),
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', order.id)
+      .is('shiprocket_order_id', null)
+      .in('shiprocket_status', ['not_created', 'not_configured', 'failed']);
+    if (saveError) {
+      console.error(`Could not save Shiprocket invocation failure for ${order.id}:`, saveError.message);
+    }
+    console.error(`Shiprocket Edge Function invocation failed for ${order.id}: ${errorMessage}`);
+    return { status: 'reconciliation_required', error: errorMessage };
   }
 };
 
@@ -3315,6 +3258,10 @@ const markPayuOrderVerified = async (order, transaction) => {
     updatedOrder.shiprocket_status = shippingSync.status;
     updatedOrder.shiprocket_order_id = shippingSync.orderId || null;
     updatedOrder.shiprocket_shipment_id = shippingSync.shipmentId || null;
+    updatedOrder.shiprocket_awb = shippingSync.awb || updatedOrder.shiprocket_awb || null;
+    updatedOrder.shiprocket_courier = shippingSync.courier || updatedOrder.shiprocket_courier || null;
+    updatedOrder.shiprocket_tracking_url = shippingSync.trackingUrl || updatedOrder.shiprocket_tracking_url || null;
+    updatedOrder.shiprocket_error = shippingSync.error || null;
   }
   return { order: updatedOrder };
 };
@@ -3330,7 +3277,11 @@ const verifyAndUpdatePayuOrder = async (order) => {
         ...order,
         shiprocket_status: shippingSync.status,
         shiprocket_order_id: shippingSync.orderId || null,
-        shiprocket_shipment_id: shippingSync.shipmentId || null
+        shiprocket_shipment_id: shippingSync.shipmentId || null,
+        shiprocket_awb: shippingSync.awb || null,
+        shiprocket_courier: shippingSync.courier || null,
+        shiprocket_tracking_url: shippingSync.trackingUrl || null,
+        shiprocket_error: shippingSync.error || null
       };
     }
     return { verified: true, order };
@@ -3403,11 +3354,13 @@ const getPendingShiprocketOrders = async () => {
       (totalOrders === null || offset < totalOrders)) {
     const { data, count, error } = await supabase.from('orders')
       .select(
-        'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id',
+        'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id, shiprocket_awb, shiprocket_error, shiprocket_attempt_count, shiprocket_last_attempt_at, shiprocket_next_retry_at',
         { count: 'exact' }
       )
       .in('status', ['Pending', 'Payment Verified', 'Confirmed'])
-      .or('shiprocket_status.is.null,shiprocket_status.in.(not_created,not_configured)')
+      .in('shiprocket_status', [
+        'not_created', 'not_configured', 'failed', 'reconciliation_required', 'created', 'processing'
+      ])
       .order('created_at', { ascending: true })
       .order('id', { ascending: true })
       .range(offset, offset + FULFILLMENT_SYNC_PAGE_SIZE - 1);
@@ -3425,9 +3378,6 @@ const getPendingShiprocketOrders = async () => {
 };
 
 const reconcilePendingShiprocketOrders = async () => {
-  if (!String(process.env.SHIPROCKET_EMAIL || '').trim() ||
-      !String(process.env.SHIPROCKET_PASSWORD || '')) return;
-
   const eligibleOrders = await getPendingShiprocketOrders();
   let nextIndex = 0;
   const workerCount = Math.min(FULFILLMENT_SYNC_CONCURRENCY, eligibleOrders.length);
@@ -3830,7 +3780,11 @@ app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) =
         ...order,
         shiprocket_status: shippingSync.status,
         shiprocket_order_id: shippingSync.orderId || order.shiprocket_order_id || null,
-        shiprocket_shipment_id: shippingSync.shipmentId || order.shiprocket_shipment_id || null
+        shiprocket_shipment_id: shippingSync.shipmentId || order.shiprocket_shipment_id || null,
+        shiprocket_awb: shippingSync.awb || order.shiprocket_awb || null,
+        shiprocket_courier: shippingSync.courier || order.shiprocket_courier || null,
+        shiprocket_tracking_url: shippingSync.trackingUrl || order.shiprocket_tracking_url || null,
+        shiprocket_error: shippingSync.error || null
       };
     }
 
@@ -4028,50 +3982,34 @@ app.post('/api/fulfillment-events', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid fulfillment event' });
     }
 
-    const { data: order, error: lookupError } = await supabase.from('orders')
-      .select('id, status, status_history, payment_method, shiprocket_order_id, shiprocket_awb, shiprocket_courier')
-      .eq('id', event.orderId)
-      .maybeSingle();
-    if (lookupError) throw lookupError;
-    if (!order || String(order.shiprocket_order_id || '') !== event.shiprocketOrderId) {
-      return res.status(200).json({ success: true, ignored: true });
+    const eventId = getShiprocketWebhookEventId(event);
+    const trackingUrl = event.awb
+      ? `https://shiprocket.co/tracking/${encodeURIComponent(event.awb)}`
+      : null;
+    const { data: processedEvent, error: processError } = await supabase.rpc(
+      'process_shiprocket_webhook',
+      {
+        p_event_id: eventId,
+        p_order_id: event.orderId,
+        p_shiprocket_order_id: event.shiprocketOrderId,
+        p_status: event.status,
+        p_awb: event.awb,
+        p_courier: event.courier,
+        p_tracking_url: trackingUrl
+      }
+    );
+    if (processError) throw processError;
+    if (processedEvent?.status === 'updated' && processedEvent.statusChanged) {
+      const { data: updatedOrder, error: orderError } = await supabase.from('orders')
+        .select('*').eq('id', event.orderId).maybeSingle();
+      if (orderError) throw orderError;
+      if (updatedOrder) dispatchStatusEmail('order', processedEvent.orderStatus, updatedOrder);
     }
-
-    const mappedStatus = mapShiprocketStatusToOrderStatus(event.status);
-    const canUpdateOrder = mappedStatus &&
-      canApplyShiprocketOrderStatus(order.status, mappedStatus) &&
-      (order.payment_method !== 'online' || isOnlinePaymentVerified(order));
-    const statusChanged = Boolean(canUpdateOrder && mappedStatus !== order.status);
-    const statusHistory = Array.isArray(order.status_history) ? order.status_history : [];
-    const nextHistory = statusChanged
-      ? [...statusHistory, {
-        status: mappedStatus,
-        timestamp: new Date().toISOString(),
-        updatedBy: 'Shiprocket',
-        trackingStatus: event.status
-      }]
-      : statusHistory;
-    const updatedAt = new Date().toISOString();
-
-    const { data: updatedOrder, error: updateError } = await supabase.from('orders').update({
-      ...(statusChanged ? { status: mappedStatus, status_history: nextHistory } : {}),
-      shiprocket_tracking_status: event.status,
-      shiprocket_tracking_updated_at: updatedAt,
-      shiprocket_awb: event.awb || order.shiprocket_awb || null,
-      shiprocket_courier: event.courier || order.shiprocket_courier || null,
-      updated_at: updatedAt
-    }).eq('id', order.id)
-      .eq('shiprocket_order_id', event.shiprocketOrderId)
-      .select()
-      .maybeSingle();
-    if (updateError) throw updateError;
-    if (!updatedOrder) return res.status(200).json({ success: true, ignored: true });
-
-    if (statusChanged) dispatchStatusEmail('order', mappedStatus, updatedOrder);
     res.json({
       success: true,
-      status: updatedOrder.status,
-      shiprocketTrackingStatus: updatedOrder.shiprocket_tracking_status
+      status: processedEvent?.status || 'ignored',
+      orderStatus: processedEvent?.orderStatus || null,
+      shiprocketTrackingStatus: event.status
     });
   } catch (error) {
     console.error('Fulfillment webhook processing failed:', error.message);
@@ -4271,7 +4209,7 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
       return res.status(409).json({ success: false, message: 'This order is not eligible for Shiprocket' });
     }
 
-    const result = await syncOrderToShiprocket(order, { retry: true });
+    const result = await syncOrderToShiprocket(order, { retry: true, force: true });
     if (result.status === 'failed') {
       return res.status(502).json({
         success: false,
@@ -4286,7 +4224,11 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
       success: true,
       shiprocketStatus: result.status,
       shiprocketOrderId: result.orderId || null,
-      shiprocketShipmentId: result.shipmentId || null
+      shiprocketShipmentId: result.shipmentId || null,
+      shiprocketAwb: result.awb || null,
+      shiprocketCourier: result.courier || null,
+      shiprocketTrackingUrl: result.trackingUrl || null,
+      shiprocketError: result.error || null
     });
   } catch (error) {
     console.error('Admin Shiprocket retry failed:', error.message);
@@ -4296,11 +4238,6 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
 
 app.post('/api/admin/orders/shiprocket/sync-pending', requireAdmin, async (req, res) => {
   try {
-    if (!String(process.env.SHIPROCKET_EMAIL || '').trim() ||
-        !String(process.env.SHIPROCKET_PASSWORD || '')) {
-      return res.status(503).json({ success: false, message: 'Shiprocket credentials are not configured' });
-    }
-
     const orders = [];
     const pageSize = 500;
     let offset = 0;
@@ -4308,7 +4245,7 @@ app.post('/api/admin/orders/shiprocket/sync-pending', requireAdmin, async (req, 
     while (totalOrders === null || offset < totalOrders) {
       const { data, count, error } = await supabase.from('orders')
         .select(
-          'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id',
+          'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id, shiprocket_awb, shiprocket_next_retry_at',
           { count: 'exact' }
         )
         .order('created_at', { ascending: true })
@@ -4322,8 +4259,7 @@ app.post('/api/admin/orders/shiprocket/sync-pending', requireAdmin, async (req, 
     }
 
     const eligibleOrders = orders.filter(order =>
-      ['not_created', 'not_configured', 'failed'].includes(order.shiprocket_status || 'not_created') &&
-      isShiprocketEligibleOrder(order)
+      isAutoShiprocketSyncCandidate(order, isOnlinePaymentVerified(order))
     );
     const results = new Array(eligibleOrders.length);
     let nextIndex = 0;
@@ -4475,11 +4411,12 @@ app.patch('/api/orders/:id/cancel', requireAuth, async (req, res) => {
 app.get('/api/delivery/dashboard', requireAuth, requireDeliveryPerson, async (req, res) => {
   try {
     const activeOrderStatuses = [
-      'Shipped', 'Delivered', 'Return Requested', 'Return Approved', 'Return Pickup Scheduled'
+      'Confirmed', 'Payment Verified', 'Shipped', 'Delivered',
+      'Return Requested', 'Return Approved', 'Return Pickup Scheduled'
     ];
     const { data: assignedOrders, error: ordersError } = await supabase
       .from('orders')
-      .select('id, user_name, items, total, payment_method, delivery, status, created_at, updated_at')
+      .select('id, user_name, items, total, payment_method, status_history, delivery, status, created_at, updated_at')
       .eq('delivery_person_id', req.deliveryPerson.id)
       .in('status', activeOrderStatuses)
       .order('updated_at', { ascending: false })
@@ -4522,7 +4459,9 @@ app.get('/api/delivery/dashboard', requireAuth, requireDeliveryPerson, async (re
     res.json({
       success: true,
       deliveryPerson: { id: req.deliveryPerson.id, name: req.deliveryPerson.name },
-      orders: orders.filter(order => order.status === 'Shipped').map(order => ({
+      orders: orders.filter(order =>
+        isDeliveryAssignableOrder(order, isOnlinePaymentVerified(order))
+      ).map(order => ({
         id: order.id,
         orderCode: order.id.slice(-6).toUpperCase(),
         customer: formatDelivery(order),
@@ -4678,13 +4617,17 @@ app.patch('/api/admin/orders/:id/delivery-person', requireAdmin, async (req, res
     }
 
     const { data: order, error: lookupError } = await supabase.from('orders')
-      .select('id, status')
+      .select('id, status, payment_method, status_history')
       .eq('id', req.params.id)
       .maybeSingle();
     if (lookupError) throw lookupError;
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!['Shipped', 'Delivered', 'Return Pickup Scheduled'].includes(order.status)) {
-      return res.status(409).json({ success: false, message: 'Assign drivers only to shipped orders or active return pickups' });
+    const assignableForDelivery = isDeliveryAssignableOrder(order, isOnlinePaymentVerified(order));
+    if (!assignableForDelivery && !['Delivered', 'Return Pickup Scheduled'].includes(order.status)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Assign drivers only to confirmed, payment-verified, shipped orders or active return pickups'
+      });
     }
 
     if (driverId) {
@@ -4697,7 +4640,7 @@ app.patch('/api/admin/orders/:id/delivery-person', requireAdmin, async (req, res
       if (driverError) throw driverError;
       if (!driver) return res.status(400).json({ success: false, message: 'Delivery account not found or inactive' });
 
-      if (order.status !== 'Shipped') {
+      if (!assignableForDelivery) {
         const { data: scheduledReturn, error: returnError } = await supabase.from('return_requests')
           .select('id')
           .eq('order_id', order.id)

@@ -30,15 +30,9 @@ services:
         value: https://velqra.co/api/payment/payu/callback
       - key: PAYU_REFUND_CALLBACK_URL
         value: https://velqra-31sl.onrender.com/api/payment/payu/refund-callback
-      - key: SHIPROCKET_EMAIL
-        sync: false
-      - key: SHIPROCKET_PASSWORD
-        sync: false
-      - key: SHIPROCKET_PICKUP_LOCATION
+      - key: SHIPROCKET_SYNC_TOKEN
         sync: false
       - key: SHIPROCKET_WEBHOOK_TOKEN
-        sync: false
-      - key: SHIPROCKET_DEFAULT_EMAIL
         sync: false
       - key: OTPFLOW_KEY
         sync: false

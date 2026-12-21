@@ -1,29 +1,35 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  buildShiprocketPayload,
   createShiprocketOrder,
   getShiprocketErrorMessage
 } = require('../utils/shiprocket');
 const {
   isValidShiprocketWebhookToken,
   normalizeShiprocketWebhook,
+  getShiprocketWebhookEventId,
   mapShiprocketStatusToOrderStatus,
   canApplyShiprocketOrderStatus
 } = require('../utils/shiprocketWebhook');
 
+const shiprocketHelpers = import(
+  '../../frontend/supabase/functions/_shared/shiprocket.mjs'
+);
+
 const env = {
-  SHIPROCKET_EMAIL: 'shipments@example.com',
-  SHIPROCKET_PASSWORD: 'test-password',
-  SHIPROCKET_PICKUP_LOCATION: 'Main Warehouse'
+  SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com',
+  SHIPROCKET_PICKUP_LOCATION: 'Main Warehouse',
+  SHIPROCKET_PACKAGE_LENGTH_CM: '10',
+  SHIPROCKET_PACKAGE_BREADTH_CM: '12',
+  SHIPROCKET_PACKAGE_HEIGHT_CM: '8',
+  SHIPROCKET_PACKAGE_WEIGHT_KG: '0.5'
 };
 
 const order = {
-  id: 'order-123',
+  id: '123e4567-e89b-42d3-a456-426614174000',
   user_name: 'Ada Lovelace',
-  user_email: '',
   payment_method: 'cod',
-  total: 250,
+  total: 255,
   delivery: {
     fullName: 'Ada Lovelace',
     phone: '+919876543210',
@@ -36,139 +42,160 @@ const order = {
     country: 'India',
     countryCode: 'IN'
   },
-  items: [{ product_id: 'product-1', name: 'Face Wash', price: 250, qty: 1 }]
+  items: [{
+    product_id: 'product-1',
+    name: 'Face Wash',
+    price: 250,
+    qty: 1
+  }]
 };
 
-test('builds a Shiprocket payload from the stored order with COD and package defaults', () => {
-  const payload = buildShiprocketPayload(order, {
-    ...env,
-    SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com'
-  }, new Date('2026-12-07T12:00:00.000Z'));
+test('builds a validated COD payload with the correct item subtotal and shipping charge', async () => {
+  const { buildShiprocketPayload } = await shiprocketHelpers;
+  const payload = buildShiprocketPayload(order, env, new Date('2026-12-07T12:00:00.000Z'));
 
-  assert.equal(payload.order_id, 'order-123');
-  assert.equal(payload.order_date, '2026-12-07 12:00:00');
+  assert.equal(payload.order_id, order.id);
+  assert.equal(payload.order_date, '2026-12-07 12:00');
   assert.equal(payload.pickup_location, 'Main Warehouse');
   assert.equal(payload.payment_method, 'COD');
   assert.equal(payload.billing_phone, '9876543210');
   assert.equal(payload.billing_email, 'orders@example.com');
-  assert.deepEqual(payload.order_items, [{
-    name: 'Face Wash',
-    sku: 'product-1',
-    units: 1,
-    selling_price: 250,
-    discount: 0,
-    tax: 0,
-    hsn: ''
-  }]);
+  assert.equal(payload.sub_total, 250);
+  assert.equal(payload.shipping_charges, 5);
   assert.deepEqual(
     [payload.length, payload.breadth, payload.height, payload.weight],
-    [10, 10, 10, 0.5]
+    [10, 12, 8, 0.5]
+  );
+  assert.equal(payload.order_items[0].sku, 'product-1');
+  assert.equal(payload.order_items[0].units, 1);
+  assert.equal(payload.order_items[0].selling_price, 250);
+});
+
+test('builds prepaid payloads and validates Indian mobile numbers', async () => {
+  const { buildShiprocketPayload } = await shiprocketHelpers;
+  const prepaidOrder = { ...order, payment_method: 'online' };
+  const payload = buildShiprocketPayload(prepaidOrder, env);
+  assert.equal(payload.payment_method, 'Prepaid');
+  assert.equal(payload.payment_method, 'Prepaid');
+
+  assert.throws(
+    () => buildShiprocketPayload({
+      ...prepaidOrder,
+      delivery: { ...order.delivery, phone: '1234567890' }
+    }, env),
+    /Invalid Indian mobile number/
   );
 });
 
-test('authenticates and creates a Shiprocket order, returning provider IDs only', async () => {
+test('rejects missing pickup, package dimensions, SKU and customer details rather than inventing values', async () => {
+  const { buildShiprocketPayload } = await shiprocketHelpers;
+  assert.throws(
+    () => buildShiprocketPayload(order, { ...env, SHIPROCKET_PICKUP_LOCATION: '' }),
+    /SHIPROCKET_PICKUP_LOCATION/
+  );
+  assert.throws(
+    () => buildShiprocketPayload(order, { ...env, SHIPROCKET_PACKAGE_WEIGHT_KG: '' }),
+    /SHIPROCKET_PACKAGE_WEIGHT_KG/
+  );
+  assert.throws(
+    () => buildShiprocketPayload({
+      ...order,
+      items: [{ ...order.items[0], product_id: null }]
+    }, env),
+    /name, SKU, quantity or price/
+  );
+  assert.throws(
+    () => buildShiprocketPayload({
+      ...order,
+      delivery: { ...order.delivery, email: '' },
+      user_email: ''
+    }, { ...env, SHIPROCKET_DEFAULT_EMAIL: '' }),
+    /customer or delivery details/
+  );
+});
+
+test('invokes the protected Supabase Edge Function with retry intent and returns its real status', async () => {
+  const previousToken = process.env.SHIPROCKET_SYNC_TOKEN;
+  process.env.SHIPROCKET_SYNC_TOKEN = 'internal-token';
   const requests = [];
-  const result = await createShiprocketOrder(order, {
-    env: { ...env, SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com' },
-    now: new Date('2026-12-07T12:00:00.000Z'),
-    httpClient: {
-      async post(url, body, options) {
-        requests.push({ url, body, options });
-        if (url.endsWith('/auth/login')) return { data: { token: 'access-token' } };
-        return { data: { order_id: 321, shipment_id: 654 } };
-      }
-    }
-  });
-
-  assert.equal(requests[0].url, 'https://apiv2.shiprocket.in/v1/external/auth/login');
-  assert.deepEqual(requests[0].body, {
-    email: 'shipments@example.com',
-    password: 'test-password'
-  });
-  assert.equal(requests[1].url, 'https://apiv2.shiprocket.in/v1/external/orders/create/adhoc');
-  assert.equal(requests[1].options.headers.Authorization, 'Bearer access-token');
-  assert.deepEqual(result, { status: 'created', orderId: '321', shipmentId: '654' });
-});
-
-test('extracts Shiprocket IDs from nested response data', async () => {
-  const result = await createShiprocketOrder(order, {
-    env: { ...env, SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com' },
-    httpClient: {
-      async post(url) {
-        if (url.endsWith('/auth/login')) return { data: { token: 'access-token' } };
-        return { data: { data: [{ order_id: 321, shipment_id: 654 }] } };
-      }
-    }
-  });
-
-  assert.deepEqual(result, { status: 'created', orderId: '321', shipmentId: '654' });
-});
-
-test('includes safe Shiprocket response details when IDs are missing', async () => {
-  await assert.rejects(
-    createShiprocketOrder(order, {
-      env: { ...env, SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com' },
-      httpClient: {
-        async post(url) {
-          if (url.endsWith('/auth/login')) return { data: { token: 'access-token' } };
-          return {
-            data: {
-              message: 'Order already exists',
-              status_code: 400,
-              order_id: 321
-            }
-          };
+  try {
+    const result = await createShiprocketOrder(order, {
+      retry: true,
+      force: true,
+      supabase: {
+        functions: {
+          async invoke(name, options) {
+            requests.push({ name, options });
+            return {
+              data: { status: 'created', orderId: '321', shipmentId: '654' },
+              error: null
+            };
+          }
         }
       }
-    }),
-    /Order already exists; status_code: 400/
-  );
-});
+    });
 
-test('reports missing credentials and rejects incomplete Shiprocket configuration', async () => {
-  assert.deepEqual(await createShiprocketOrder(order, { env: {} }), { status: 'not_configured' });
-  await assert.rejects(
-    createShiprocketOrder(order, { env: { SHIPROCKET_EMAIL: 'shipments@example.com' } }),
-    /Both SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD are required/
-  );
-});
-
-test('includes Shiprocket validation details in the saved failure reason', () => {
-  assert.equal(
-    getShiprocketErrorMessage({
-      message: 'Request failed',
-      response: {
-        status: 422,
-        data: { errors: { billing_pincode: ['The pincode is invalid'] } }
+    assert.deepEqual(requests, [{
+      name: 'shiprocket-sync',
+      options: {
+        body: { orderId: order.id, retry: true, force: true },
+        headers: { 'x-shiprocket-sync-token': 'internal-token' }
       }
+    }]);
+    assert.deepEqual(result, { status: 'created', orderId: '321', shipmentId: '654' });
+  } finally {
+    if (previousToken === undefined) delete process.env.SHIPROCKET_SYNC_TOKEN;
+    else process.env.SHIPROCKET_SYNC_TOKEN = previousToken;
+  }
+});
+
+test('surfaces Edge Function failures and malformed responses', async () => {
+  await assert.rejects(
+    createShiprocketOrder(order, {
+      supabase: { functions: { invoke: async () => ({ data: null, error: new Error('offline') }) } }
     }),
-    'Shiprocket request failed with HTTP 422: {"billing_pincode":["The pincode is invalid"]}'
+    /Edge Function request failed: offline/
+  );
+  await assert.rejects(
+    createShiprocketOrder(order, {
+      supabase: { functions: { invoke: async () => ({ data: {}, error: null }) } }
+    }),
+    /invalid response/
   );
   assert.equal(
-    getShiprocketErrorMessage({ message: 'Network Error' }),
-    'Network Error'
+    getShiprocketErrorMessage({ message: 'temporary\u0000failure' }),
+    'temporary failure'
   );
 });
 
-test('normalizes authenticated Shiprocket tracking events and maps safe order transitions', () => {
+test('normalizes official Shiprocket webhook fields and validates the x-api-key token', () => {
   const event = normalizeShiprocketWebhook({
-    order_id: '123e4567-e89b-42d3-a456-426614174000',
+    order_id: order.id,
     sr_order_id: 321,
     shipment_status: 'OUT FOR DELIVERY',
+    shipment_status_id: 19,
+    current_timestamp: '21 12 2026 10:30:00',
     awb: 'awb-123',
     courier_name: 'Courier'
   });
 
   assert.deepEqual(event, {
-    orderId: '123e4567-e89b-42d3-a456-426614174000',
+    orderId: order.id,
     shiprocketOrderId: '321',
     status: 'OUT FOR DELIVERY',
+    statusId: '19',
+    timestamp: '21 12 2026 10:30:00',
     awb: 'awb-123',
     courier: 'Courier'
   });
   assert.equal(isValidShiprocketWebhookToken('shared-token', 'shared-token'), true);
   assert.equal(isValidShiprocketWebhookToken('wrong-token', 'shared-token'), false);
   assert.equal(normalizeShiprocketWebhook({ order_id: 'bad', sr_order_id: 321 }), null);
+  assert.equal(getShiprocketWebhookEventId(event), getShiprocketWebhookEventId({ ...event }));
+  assert.notEqual(
+    getShiprocketWebhookEventId(event),
+    getShiprocketWebhookEventId({ ...event, status: 'DELIVERED' })
+  );
   assert.equal(mapShiprocketStatusToOrderStatus('OUT_FOR_DELIVERY'), 'Shipped');
   assert.equal(mapShiprocketStatusToOrderStatus('DELIVERED'), 'Delivered');
   assert.equal(mapShiprocketStatusToOrderStatus('RTO'), null);

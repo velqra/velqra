@@ -96,6 +96,10 @@ create table if not exists public.orders (
   shiprocket_tracking_updated_at timestamptz,
   shiprocket_awb text,
   shiprocket_courier text,
+  shiprocket_tracking_url text,
+  shiprocket_attempt_count integer not null default 0,
+  shiprocket_last_attempt_at timestamptz,
+  shiprocket_next_retry_at timestamptz,
   delivery_person_id uuid references public.users (id) on delete set null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -113,6 +117,17 @@ create index if not exists orders_status_created_at_idx
   on public.orders (status, created_at desc);
 create index if not exists orders_delivery_person_status_idx
   on public.orders (delivery_person_id, status, updated_at desc);
+create index if not exists orders_shiprocket_retry_idx
+  on public.orders (shiprocket_status, shiprocket_next_retry_at)
+  where shiprocket_status in ('not_created', 'failed', 'reconciliation_required', 'created');
+
+create table if not exists public.shiprocket_webhook_events (
+  event_id text primary key check (event_id ~ '^[0-9a-f]{64}$'),
+  received_at timestamptz not null default now()
+);
+alter table public.shiprocket_webhook_events enable row level security;
+revoke all on public.shiprocket_webhook_events from public, anon, authenticated;
+grant all on public.shiprocket_webhook_events to service_role;
 
 create table if not exists public.carts (
   user_id uuid primary key references public.users (id) on delete cascade,
@@ -281,11 +296,18 @@ alter table public.orders
   add column if not exists shiprocket_order_id text,
   add column if not exists shiprocket_shipment_id text,
   add column if not exists shiprocket_error text,
+  add column if not exists shiprocket_tracking_url text,
+  add column if not exists shiprocket_attempt_count integer not null default 0,
+  add column if not exists shiprocket_last_attempt_at timestamptz,
+  add column if not exists shiprocket_next_retry_at timestamptz,
   add column if not exists delivery_person_id uuid references public.users (id) on delete set null;
 
 create index if not exists orders_stock_held_idx
   on public.orders (id)
   where stock_held = true;
+create index if not exists orders_shiprocket_retry_idx
+  on public.orders (shiprocket_status, shiprocket_next_retry_at)
+  where shiprocket_status in ('not_created', 'failed', 'reconciliation_required', 'created');
 
 do $$
 declare

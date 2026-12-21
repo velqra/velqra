@@ -37,8 +37,10 @@ const isShiprocketOrderRetryable = (order) => {
       order.statusHistory.some(entry =>
         entry.status === 'Payment Verified' && entry.updatedBy === 'PayU'
       ));
+  const canRetry = ['not_created', 'not_configured', 'failed', 'reconciliation_required'].includes(shiprocketStatus) ||
+    (shiprocketStatus === 'created' && !order.shiprocketAwb);
   return ['Pending', 'Payment Verified', 'Confirmed'].includes(order.status) &&
-    ['not_created', 'not_configured', 'failed'].includes(shiprocketStatus) &&
+    canRetry &&
     isPaymentVerified;
 };
 const EXCHANGE_RATES_CACHE_KEY = 'velqra_exchange_rates';
@@ -7117,6 +7119,46 @@ export default function App() {
                                     }`}>
                                       Shiprocket: {order.shiprocketStatus || 'not_created'}
                                     </div>
+                                    {order.shiprocketOrderId && (
+                                      <div className="mt-1 text-[10px] text-slate-500">
+                                        SR Order: {order.shiprocketOrderId}
+                                      </div>
+                                    )}
+                                    {order.shiprocketShipmentId && (
+                                      <div className="text-[10px] text-slate-500">
+                                        Shipment: {order.shiprocketShipmentId}
+                                      </div>
+                                    )}
+                                    {order.shiprocketAwb && (
+                                      <div className="text-[10px] text-slate-500">
+                                        AWB: {order.shiprocketAwb}
+                                      </div>
+                                    )}
+                                    {order.shiprocketCourier && (
+                                      <div className="text-[10px] text-slate-500">
+                                        Courier: {order.shiprocketCourier}
+                                      </div>
+                                    )}
+                                    {order.shiprocketTrackingStatus && (
+                                      <div className="text-[10px] text-slate-500">
+                                        Tracking: {order.shiprocketTrackingStatus}
+                                      </div>
+                                    )}
+                                    {order.shiprocketTrackingUrl && (
+                                      <a
+                                        href={order.shiprocketTrackingUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="mt-1 inline-block text-[10px] font-bold text-blue-700 underline"
+                                      >
+                                        Track shipment
+                                      </a>
+                                    )}
+                                    {order.shiprocketError && (
+                                      <p className="mt-1 max-w-56 break-words text-[10px] text-red-600">
+                                        {order.shiprocketError}
+                                      </p>
+                                    )}
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">

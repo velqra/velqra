@@ -1,0 +1,17 @@
+# VELQRA Robots.txt
+
+User-agent: *
+Disallow: /
+
+Allow: /$
+Allow: /product/
+Allow: /about
+Allow: /privacy-policy
+Allow: /terms-policy
+Allow: /return-refund-policy
+Allow: /shipping-policy
+Allow: /contact-policy
+Allow: /orders/track/
+Allow: /sitemap.xml
+
+Sitemap: https://velqra.co/sitemap.xml

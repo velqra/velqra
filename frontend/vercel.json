@@ -4,15 +4,15 @@
   "rewrites": [
     {
       "source": "/sitemap.xml",
-      "destination": "https://velqra-aeap.onrender.com/api/sitemap.xml"
+      "destination": "https://velqra-31sl.onrender.com/api/sitemap.xml"
     },
     {
       "source": "/api/:path*",
-      "destination": "https://velqra-aeap.onrender.com/api/:path*"
+      "destination": "https://velqra-31sl.onrender.com/api/:path*"
     },
     {
       "source": "/uploads/:path*",
-      "destination": "https://velqra-aeap.onrender.com/uploads/:path*"
+      "destination": "https://velqra-31sl.onrender.com/uploads/:path*"
     },
     {
       "source": "/(.*)",

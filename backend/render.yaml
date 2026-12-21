@@ -21,7 +21,7 @@ services:
       - key: FRONTEND_URL
         value: https://velqra.co
       - key: BACKEND_URL
-        value: https://velqra-aeap.onrender.com
+        value: https://velqra-31sl.onrender.com
       - key: PAYU_BASE_URL
         value: https://secure.payu.in/_payment
       - key: PAYU_SUCCESS_URL
@@ -29,7 +29,7 @@ services:
       - key: PAYU_FAILURE_URL
         value: https://velqra.co/api/payment/payu/callback
       - key: PAYU_REFUND_CALLBACK_URL
-        value: https://velqra-aeap.onrender.com/api/payment/payu/refund-callback
+        value: https://velqra-31sl.onrender.com/api/payment/payu/refund-callback
       - key: SHIPROCKET_EMAIL
         sync: false
       - key: SHIPROCKET_PASSWORD
@@ -71,4 +71,4 @@ services:
       - key: NODE_ENV
         value: production
       - key: BACKEND_ORIGIN
-        value: https://velqra-aeap.onrender.com
+        value: https://velqra-31sl.onrender.com

@@ -74,6 +74,8 @@ const getShiprocketStatusDisplay = (status) => {
     created: 'Added',
     failed: 'Failed',
     processing: 'Processing',
+    reconciliation_required: 'Needs retry',
+    retry_scheduled: 'Retry scheduled',
     not_configured: 'Not configured',
     not_created: 'Not added'
   };
@@ -6908,6 +6910,8 @@ export default function App() {
                                     <div className={`mt-1 text-[10px] font-semibold ${
                                       order.shiprocketStatus === 'created' ? 'text-emerald-700' :
                                       order.shiprocketStatus === 'failed' ? 'text-red-600' :
+                                      ['reconciliation_required', 'retry_scheduled'].includes(order.shiprocketStatus)
+                                        ? 'text-amber-700' :
                                       'text-slate-500'
                                     }`}>
                                       Shiprocket: {getShiprocketStatusDisplay(order.shiprocketStatus)}

@@ -266,6 +266,11 @@ const getToken = async () => {
   }
 };
 
+const verifyShiprocketConnection = async () => {
+  await getToken();
+  return true;
+};
+
 const assignCourier = async (order, token, shipmentId) => {
   const pickupPincode = String(process.env.SHIPROCKET_PICKUP_PINCODE || '').trim();
   if (!/^\d{6}$/.test(pickupPincode)) {
@@ -386,5 +391,6 @@ module.exports = {
   getShiprocketAssignmentResult,
   getShiprocketCreateResult,
   getShiprocketErrorMessage,
-  getShiprocketLabelUrl
+  getShiprocketLabelUrl,
+  verifyShiprocketConnection
 };

@@ -4,7 +4,8 @@ const {
   buildShiprocketPayload,
   getShiprocketAssignmentResult,
   getShiprocketCreateResult,
-  getShiprocketLabelUrl
+  getShiprocketLabelUrl,
+  verifyShiprocketConnection
 } = require('../utils/shiprocket');
 const {
   normalizeShiprocketWebhook,
@@ -90,4 +91,22 @@ test('normalizes Shiprocket webhooks and maps delivery statuses', () => {
   assert.equal(canApplyShiprocketOrderStatus('Pending', 'Shipped'), true);
   assert.equal(canApplyShiprocketOrderStatus('Payment Verified', 'Delivered'), true);
   assert.equal(canApplyShiprocketOrderStatus('Payment Verification Pending', 'Shipped'), false);
+});
+
+test('reports missing Shiprocket credentials explicitly', async () => {
+  const previousEmail = process.env.SHIPROCKET_EMAIL;
+  const previousPassword = process.env.SHIPROCKET_PASSWORD;
+  delete process.env.SHIPROCKET_EMAIL;
+  delete process.env.SHIPROCKET_PASSWORD;
+  try {
+    await assert.rejects(
+      verifyShiprocketConnection(),
+      /Shiprocket API credentials are not configured/
+    );
+  } finally {
+    if (previousEmail === undefined) delete process.env.SHIPROCKET_EMAIL;
+    else process.env.SHIPROCKET_EMAIL = previousEmail;
+    if (previousPassword === undefined) delete process.env.SHIPROCKET_PASSWORD;
+    else process.env.SHIPROCKET_PASSWORD = previousPassword;
+  }
 });

@@ -19,7 +19,11 @@ const {
 } = require('./utils/payu');
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
-const { createShiprocketOrder, getShiprocketErrorMessage } = require('./utils/shiprocket');
+const {
+  createShiprocketOrder,
+  getShiprocketErrorMessage,
+  verifyShiprocketConnection
+} = require('./utils/shiprocket');
 const {
   isValidShiprocketWebhookToken,
   normalizeShiprocketWebhook,
@@ -5288,6 +5292,11 @@ ensureBootstrapAdmin().then(() => {
     console.log(`📁 Uploads: ${uploadsDir}`);
     console.log(`📱 OTPFlow: ${otpFlowApiKey ? 'Live' : (smsTestMode ? '🧪 Test Mode' : 'Not configured')}`);
     console.log(`📧 Email: ❌ DISABLED`);
+    void verifyShiprocketConnection()
+      .then(() => console.log('🚚 Shiprocket connection: OK'))
+      .catch(error => console.error(
+        `🚚 Shiprocket connection failed: ${getShiprocketErrorMessage(error)}`
+      ));
     void reconcileFulfillmentOrders();
     const fulfillmentReconciliationTimer = setInterval(
       () => void reconcileFulfillmentOrders(),

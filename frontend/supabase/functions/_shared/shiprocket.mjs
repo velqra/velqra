@@ -132,6 +132,9 @@ export const getShiprocketResponseObjects = (value) => {
   const objects = [value];
   if (value.data && typeof value.data === 'object') objects.push(value.data);
   if (value.data?.data && typeof value.data.data === 'object') objects.push(value.data.data);
+  if (value.response?.data && typeof value.response.data === 'object') {
+    objects.push(value.response.data);
+  }
   if (Array.isArray(value.data)) objects.push(...value.data);
   if (Array.isArray(value.data?.data)) objects.push(...value.data.data);
   return objects.filter(item => item && !Array.isArray(item));
@@ -146,6 +149,54 @@ export const getShiprocketResponseValue = (objects, keys) => {
   }
   return null;
 };
+
+export const getShiprocketCreateResult = (data) => {
+  const objects = getShiprocketResponseObjects(data);
+  const statusCode = Number(getShiprocketResponseValue(objects, ['status_code']));
+  if (statusCode !== 1) {
+    throw new Error('Shiprocket create response did not report success');
+  }
+  const orderId = String(getShiprocketResponseValue(objects, ['order_id']) || '');
+  const shipmentId = String(getShiprocketResponseValue(objects, ['shipment_id']) || '');
+  if (!/^\d+$/.test(orderId) || !/^\d+$/.test(shipmentId)) {
+    throw new Error('Shiprocket create response did not include valid order and shipment IDs');
+  }
+  return { orderId, shipmentId };
+};
+
+export const getShiprocketAssignmentResult = (data) => {
+  const objects = getShiprocketResponseObjects(data);
+  const status = Number(getShiprocketResponseValue(objects, ['awb_assign_status']));
+  if (status !== 1) {
+    throw new Error('Shiprocket courier assignment did not report success');
+  }
+  const assigned = objects.find(item =>
+    item.awb_code || item.awb || item.courier_name
+  ) || {};
+  const awb = String(assigned.awb_code || assigned.awb || '').trim();
+  const courier = String(assigned.courier_name || '').trim();
+  if (!awb || !courier) {
+    throw new Error('Shiprocket courier assignment response did not include AWB and courier');
+  }
+  return { awb, courier };
+};
+
+export const validateShiprocketPickupLocation = (data, configuredLocation) => {
+  const locations = Array.isArray(data?.data?.shipping_address)
+    ? data.data.shipping_address
+    : [];
+  const configured = String(configuredLocation || '').trim();
+  if (!configured || !locations.some(item =>
+    String(item?.pickup_location || '').trim() === configured
+  )) {
+    throw new Error(
+      'SHIPROCKET_PICKUP_LOCATION does not match a pickup location returned by Shiprocket'
+    );
+  }
+};
+
+export const isAmbiguousShiprocketError = (message) =>
+  /timeout|timed out|abort|HTTP 429|HTTP 5\d\d|network/i.test(String(message || ''));
 
 export const getShiprocketErrorMessage = (status, response, fallback = '') => {
   const providerMessage = response?.errors

@@ -1,9 +1,11 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   buildShiprocketPayload,
+  getShiprocketAssignmentResult,
+  getShiprocketCreateResult,
   getShiprocketErrorMessage,
-  getShiprocketResponseObjects,
-  getShiprocketResponseValue,
+  isAmbiguousShiprocketError,
+  validateShiprocketPickupLocation,
   shiprocketApiUrl
 } from '../_shared/shiprocket.mjs';
 
@@ -93,6 +95,43 @@ const recoverExistingOrder = async (order: Record<string, any>, token: string) =
     : null;
 };
 
+const recoverShipmentAssignment = async (shipmentId: string, token: string) => {
+  const { response, data } = await providerRequest(`/shipments/${shipmentId}`, token);
+  if (!response.ok) {
+    throw new Error(getShiprocketErrorMessage(
+      response.status,
+      data,
+      'Could not reconcile Shiprocket shipment'
+    ));
+  }
+  const shipment = data?.data || {};
+  const awb = String(shipment.awb || '').trim();
+  const courier = String(shipment.courier || '').trim();
+  return awb && courier
+    ? {
+        awb,
+        courier,
+        trackingUrl: `https://shiprocket.co/tracking/${encodeURIComponent(awb)}`
+      }
+    : null;
+};
+
+const validatePickupLocation = async (token: string) => {
+  const configuredLocation = Deno.env.get('SHIPROCKET_PICKUP_LOCATION')?.trim();
+  if (!configuredLocation) {
+    throw new Error('SHIPROCKET_PICKUP_LOCATION must match a location in Shiprocket');
+  }
+  const response = await providerRequest('/settings/company/pickup', token);
+  if (!response.response.ok) {
+    throw new Error(getShiprocketErrorMessage(
+      response.response.status,
+      response.data,
+      'Could not validate Shiprocket pickup location'
+    ));
+  }
+  validateShiprocketPickupLocation(response.data, configuredLocation);
+};
+
 const assignCourier = async (
   order: Record<string, any>,
   token: string,
@@ -108,6 +147,8 @@ const assignCourier = async (
     delivery_postcode: String(order.delivery?.pincode || ''),
     weight: String(weight),
     cod: order.payment_method === 'cod' ? '1' : '0',
+    declared_value: String(order.total),
+    is_return: '0',
     length: String(Deno.env.get('SHIPROCKET_PACKAGE_LENGTH_CM')),
     breadth: String(Deno.env.get('SHIPROCKET_PACKAGE_BREADTH_CM')),
     height: String(Deno.env.get('SHIPROCKET_PACKAGE_HEIGHT_CM'))
@@ -143,7 +184,11 @@ const assignCourier = async (
 
   const assignment = await providerRequest('/courier/assign/awb', token, {
     method: 'POST',
-    body: { shipment_id: Number(shipmentId), courier_id: Number(courierId) }
+    body: {
+      shipment_id: Number(shipmentId),
+      courier_id: Number(courierId),
+      is_return: 0
+    }
   });
   if (!assignment.response.ok) {
     throw new Error(getShiprocketErrorMessage(
@@ -152,18 +197,12 @@ const assignCourier = async (
       'AWB assignment failed'
     ));
   }
-  const assigned = assignment.data?.response?.data || assignment.data?.data || assignment.data;
-  const awb = String(assigned?.awb_code || assigned?.awb || '').trim();
-  const courierName = String(
-    assigned?.courier_name || courier.courier_name || ''
-  ).trim();
-  if (!awb || !courierName) {
-    throw new Error('Shiprocket courier assignment response did not include AWB and courier');
-  }
+  const assigned = getShiprocketAssignmentResult(assignment.data);
+  const courierName = assigned.courier || courier.courier_name || '';
   return {
-    awb,
+    awb: assigned.awb,
     courier: courierName,
-    trackingUrl: `https://shiprocket.co/tracking/${encodeURIComponent(awb)}`
+    trackingUrl: `https://shiprocket.co/tracking/${encodeURIComponent(assigned.awb)}`
   };
 };
 
@@ -202,6 +241,11 @@ Deno.serve(async (request) => {
   let createdOrderId = order.shiprocket_order_id || null;
   let shipmentId = order.shiprocket_shipment_id || null;
   let createRequestStarted = false;
+  let recoveryRequestStarted = false;
+  let assignmentRequestStarted = false;
+  let assignmentVerified = false;
+  let finalSaveStarted = false;
+  let finalSaveSucceeded = false;
   let recoveryRequired = claim.recoveryRequired === true;
   try {
     const env = {
@@ -216,6 +260,7 @@ Deno.serve(async (request) => {
 
     if (!createdOrderId || !shipmentId) {
       if (recoveryRequired) {
+        recoveryRequestStarted = true;
         const recovered = await recoverExistingOrder(order, token);
         if (recovered) {
           createdOrderId = recovered.orderId;
@@ -224,6 +269,7 @@ Deno.serve(async (request) => {
       }
 
       if (!createdOrderId || !shipmentId) {
+        await validatePickupLocation(token);
         const payload = buildShiprocketPayload(order, env);
         createRequestStarted = true;
         const { response, data } = await providerRequest('/orders/create/adhoc', token, {
@@ -255,19 +301,9 @@ Deno.serve(async (request) => {
           });
         }
 
-        const responseObjects = getShiprocketResponseObjects(data);
-        createdOrderId = String(getShiprocketResponseValue(
-          responseObjects,
-          ['order_id', 'orderId']
-        ) || '');
-        shipmentId = String(getShiprocketResponseValue(
-          responseObjects,
-          ['shipment_id', 'shipmentId']
-        ) || '');
-        if (!createdOrderId || !shipmentId || !/^\d+$/.test(createdOrderId) ||
-            !/^\d+$/.test(shipmentId)) {
-          throw new Error('Shiprocket response did not include valid order and shipment IDs');
-        }
+        const created = getShiprocketCreateResult(data);
+        createdOrderId = created.orderId;
+        shipmentId = created.shipmentId;
 
         const { data: savedIds, error: saveIdsError } = await supabase.from('orders')
           .update({
@@ -294,7 +330,17 @@ Deno.serve(async (request) => {
       }
     }
 
-    const assignment = await assignCourier(order, token, shipmentId);
+    let assignment = null;
+    if (recoveryRequired && createdOrderId && shipmentId) {
+      recoveryRequestStarted = true;
+      assignment = await recoverShipmentAssignment(shipmentId, token);
+    }
+    if (!assignment) {
+      assignmentRequestStarted = true;
+      assignment = await assignCourier(order, token, shipmentId);
+    }
+    assignmentVerified = true;
+    finalSaveStarted = true;
     const { data: savedOrder, error: finalSaveError } = await supabase.from('orders')
       .update({
         shiprocket_status: 'created',
@@ -313,6 +359,7 @@ Deno.serve(async (request) => {
       .maybeSingle();
     if (finalSaveError) throw finalSaveError;
     if (!savedOrder) throw new Error('Shipment was created but its final status could not be stored');
+    finalSaveSucceeded = true;
 
     return json({
       status: 'created',
@@ -327,13 +374,26 @@ Deno.serve(async (request) => {
     const message = String(caughtError?.message || 'Shiprocket synchronization failed')
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
       .slice(0, 500);
-    const missingConfiguration = /credentials are not configured|must be configured|must match a location/i.test(message);
-    const uncertain = (recoveryRequired || createRequestStarted) &&
+    const missingConfiguration =
+      /credentials are not configured|must be configured|must match a location|does not match/i.test(message);
+    const uncertain = (
+      (recoveryRequired || createRequestStarted) &&
       !createdOrderId &&
-      !shipmentId;
+      !shipmentId
+    ) || (
+      assignmentRequestStarted &&
+      !assignmentVerified &&
+      isAmbiguousShiprocketError(message)
+    ) || (
+      recoveryRequestStarted &&
+      isAmbiguousShiprocketError(message)
+    ) || (
+      finalSaveStarted &&
+      !finalSaveSucceeded &&
+      assignmentVerified
+    );
     const safelyRetryable = !missingConfiguration &&
       !uncertain &&
-      !createdOrderId &&
       !/HTTP 4\d\d/.test(message);
     const { data: savedFailureState, error: saveError } = await supabase.from('orders')
       .update({
@@ -341,7 +401,7 @@ Deno.serve(async (request) => {
           ? 'not_configured'
           : uncertain
             ? 'reconciliation_required'
-            : (createdOrderId ? 'created' : 'failed'),
+            : 'failed',
         shiprocket_order_id: createdOrderId,
         shiprocket_shipment_id: shipmentId,
         shiprocket_error: message,
@@ -374,7 +434,7 @@ Deno.serve(async (request) => {
         ? 'not_configured'
         : uncertain
           ? 'reconciliation_required'
-          : (createdOrderId ? 'created' : 'failed'),
+          : 'failed',
       error: message,
       orderId: createdOrderId,
       shipmentId

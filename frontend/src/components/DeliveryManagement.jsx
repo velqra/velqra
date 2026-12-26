@@ -22,7 +22,8 @@ export default function DeliveryManagement({ orders, returnRequests, onOrderUpda
       .map(returnRequest => returnRequest.orderId)
   ), [returnRequests]);
   const eligibleOrders = useMemo(() => (orders || []).filter(order =>
-    order.status === 'Shipped' || pickupOrderIds.has(order._id)
+    ['Confirmed', 'Payment Verified', 'Shipped'].includes(order.status) ||
+    pickupOrderIds.has(order._id)
   ), [orders, pickupOrderIds]);
 
   const loadDeliveryPersons = async () => {
@@ -88,7 +89,7 @@ export default function DeliveryManagement({ orders, returnRequests, onOrderUpda
       <div className="mb-5">
         <h2 className="text-lg font-extrabold text-slate-800">Delivery team</h2>
         <p className="mt-1 text-xs text-slate-500">
-          Admin account banaye aur shipped orders ya scheduled return pickups assign kare. Driver refund update nahi kar sakta.
+          COD aur payment-verified orders shipment se pehle assign karein; delivered status sirf shipped orders ke liye hai. Scheduled return pickups bhi assign ho sakte hain.
         </p>
       </div>
 
@@ -158,7 +159,7 @@ export default function DeliveryManagement({ orders, returnRequests, onOrderUpda
           <p className="text-sm text-slate-500">Delivery accounts load ho rahe hain…</p>
         ) : eligibleOrders.length === 0 ? (
           <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-500">
-            Assign karne ke liye koi shipped order ya scheduled return pickup nahi hai.
+            Assign karne ke liye koi confirmed, payment-verified, shipped order ya scheduled return pickup nahi hai.
           </p>
         ) : (
           <div className="space-y-3">

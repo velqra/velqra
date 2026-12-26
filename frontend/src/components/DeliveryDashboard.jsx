@@ -115,7 +115,7 @@ export default function DeliveryDashboard({ currentUser, onLogout }) {
           {loading && dashboard.orders.length === 0 ? (
             <p className="rounded-2xl bg-white p-6 text-sm text-slate-500">Deliveries load ho rahi hain…</p>
           ) : dashboard.orders.length === 0 ? (
-            <p className="rounded-2xl bg-white p-6 text-sm text-slate-500">Abhi koi shipped order assign nahi hai.</p>
+            <p className="rounded-2xl bg-white p-6 text-sm text-slate-500">Abhi koi eligible order assign nahi hai.</p>
           ) : (
             <div className="grid gap-4">
               {dashboard.orders.map(order => (
@@ -125,7 +125,9 @@ export default function DeliveryDashboard({ currentUser, onLogout }) {
                       <p className="text-xs font-bold uppercase tracking-wide text-slate-400">Order #{order.orderCode}</p>
                       <h3 className="mt-1 text-lg font-extrabold">{order.customer.name}</h3>
                     </div>
-                    <span className="rounded-full bg-blue-100 px-3 py-1 text-xs font-bold text-blue-800">Shipped</span>
+                    <span className="rounded-full bg-blue-100 px-3 py-1 text-xs font-bold text-blue-800">
+                      {order.status === 'Shipped' ? 'Shipped' : `${order.status} · Awaiting shipment`}
+                    </span>
                   </div>
                   <p className="mt-3 text-sm text-slate-700">{formatAddress(order.customer)}</p>
                   <p className="mt-2 text-sm text-slate-500">{formatItems(order.items) || 'Order items'}</p>
@@ -141,19 +143,25 @@ export default function DeliveryDashboard({ currentUser, onLogout }) {
                         Call customer
                       </a>
                     )}
-                    <button
-                      type="button"
-                      disabled={updatingId === order.id}
-                      onClick={() => updateStatus(
-                        order.id,
-                        `/delivery/orders/${order.id}/status`,
-                        'Delivered',
-                        `Order #${order.orderCode} delivered successfully.`
-                      )}
-                      className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
-                    >
-                      {updatingId === order.id ? 'Updating…' : 'Mark delivered'}
-                    </button>
+                    {order.status === 'Shipped' ? (
+                      <button
+                        type="button"
+                        disabled={updatingId === order.id}
+                        onClick={() => updateStatus(
+                          order.id,
+                          `/delivery/orders/${order.id}/status`,
+                          'Delivered',
+                          `Order #${order.orderCode} delivered successfully.`
+                        )}
+                        className="rounded-xl bg-emerald-700 px-4 py-2 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        {updatingId === order.id ? 'Updating…' : 'Mark delivered'}
+                      </button>
+                    ) : (
+                      <p className="self-center text-xs text-slate-500">
+                        Mark delivered option shipment shipped hone ke baad dikhega.
+                      </p>
+                    )}
                   </div>
                 </article>
               ))}

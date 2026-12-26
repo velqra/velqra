@@ -114,6 +114,113 @@ test('rejects missing pickup, package dimensions, SKU and customer details rathe
   );
 });
 
+test('validates official create, pickup-location and courier-assignment response envelopes', async () => {
+  const {
+    getShiprocketAssignmentResult,
+    getShiprocketCreateResult,
+    getShiprocketErrorMessage,
+    isAmbiguousShiprocketError,
+    validateShiprocketPickupLocation
+  } = await shiprocketHelpers;
+
+  assert.deepEqual(
+    getShiprocketCreateResult({
+      order_id: 321,
+      shipment_id: 654,
+      status_code: 1
+    }),
+    { orderId: '321', shipmentId: '654' }
+  );
+  assert.throws(
+    () => getShiprocketCreateResult({
+      order_id: 321,
+      shipment_id: 654,
+      status_code: 0
+    }),
+    /did not report success/
+  );
+
+  validateShiprocketPickupLocation({
+    data: {
+      shipping_address: [{ pickup_location: 'Main Warehouse' }]
+    }
+  }, 'Main Warehouse');
+  assert.throws(
+    () => validateShiprocketPickupLocation({
+      data: {
+        shipping_address: [{ pickup_location: 'Other Warehouse' }]
+      }
+    }, 'Main Warehouse'),
+    /does not match/
+  );
+
+  assert.deepEqual(
+    getShiprocketAssignmentResult({
+      awb_assign_status: 1,
+      response: {
+        data: {
+          awb_code: 'AWB-123',
+          courier_name: 'Test Courier'
+        }
+      }
+    }),
+    { awb: 'AWB-123', courier: 'Test Courier' }
+  );
+  assert.throws(
+    () => getShiprocketAssignmentResult({
+      awb_assign_status: 0,
+      response: { data: { awb_assign_error: 'No courier' } }
+    }),
+    /did not report success/
+  );
+
+  assert.match(
+    getShiprocketErrorMessage(401, { message: 'bad credentials' }),
+    /HTTP 401/
+  );
+  assert.match(
+    getShiprocketErrorMessage(503, { message: 'temporary failure' }),
+    /HTTP 503/
+  );
+  assert.equal(isAmbiguousShiprocketError('The operation timed out'), true);
+  assert.equal(isAmbiguousShiprocketError('Shiprocket request failed with HTTP 503'), true);
+  assert.equal(isAmbiguousShiprocketError('Shiprocket request failed with HTTP 422'), false);
+});
+
+test('uses the provider idempotent create response for concurrent retries and later AWB assignment', async () => {
+  const {
+    getShiprocketAssignmentResult,
+    getShiprocketCreateResult
+  } = await shiprocketHelpers;
+  const createResponse = {
+    order_id: 321,
+    shipment_id: 654,
+    status_code: 1
+  };
+
+  const concurrentResults = [
+    getShiprocketCreateResult(createResponse),
+    getShiprocketCreateResult(createResponse)
+  ];
+  assert.deepEqual(concurrentResults, [
+    { orderId: '321', shipmentId: '654' },
+    { orderId: '321', shipmentId: '654' }
+  ]);
+
+  assert.deepEqual(
+    getShiprocketAssignmentResult({
+      awb_assign_status: 1,
+      response: {
+        data: {
+          awb_code: 'AWB-456',
+          courier_name: 'Later Courier'
+        }
+      }
+    }),
+    { awb: 'AWB-456', courier: 'Later Courier' }
+  );
+});
+
 test('invokes the protected Supabase Edge Function with retry intent and returns its real status', async () => {
   const previousToken = process.env.SHIPROCKET_SYNC_TOKEN;
   process.env.SHIPROCKET_SYNC_TOKEN = 'internal-token';

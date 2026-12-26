@@ -69,6 +69,16 @@ const getPayUPaymentUrl = (value) => {
   }
   return paymentUrl.href;
 };
+const getShiprocketStatusDisplay = (status) => {
+  const labels = {
+    created: 'Added',
+    failed: 'Failed',
+    processing: 'Processing',
+    not_configured: 'Not configured',
+    not_created: 'Not added'
+  };
+  return labels[status] || 'Not added';
+};
 const requireLoginResponse = (data) => {
   if (!data || typeof data !== 'object' || data.success !== true ||
       typeof data.token !== 'string' || !data.token ||
@@ -6895,6 +6905,28 @@ export default function App() {
                                     }`}>
                                       {order.status === 'Payment Verification Pending' ? '⏳ Payment Pending' : order.status}
                                     </span>
+                                    <div className={`mt-1 text-[10px] font-semibold ${
+                                      order.shiprocketStatus === 'created' ? 'text-emerald-700' :
+                                      order.shiprocketStatus === 'failed' ? 'text-red-600' :
+                                      'text-slate-500'
+                                    }`}>
+                                      Shiprocket: {getShiprocketStatusDisplay(order.shiprocketStatus)}
+                                    </div>
+                                    {order.shiprocketOrderId && (
+                                      <div className="text-[10px] text-slate-500">
+                                        SR Order: {order.shiprocketOrderId}
+                                      </div>
+                                    )}
+                                    {order.shiprocketShipmentId && (
+                                      <div className="text-[10px] text-slate-500">
+                                        Shipment: {order.shiprocketShipmentId}
+                                      </div>
+                                    )}
+                                    {order.shiprocketError && (
+                                      <p className="mt-1 max-w-56 break-words text-[10px] text-red-600">
+                                        {order.shiprocketError}
+                                      </p>
+                                    )}
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">

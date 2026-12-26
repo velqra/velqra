@@ -265,6 +265,19 @@ test('surfaces Edge Function failures and malformed responses', async () => {
   );
   await assert.rejects(
     createShiprocketOrder(order, {
+      supabase: {
+        functions: {
+          invoke: async () => ({
+            data: null,
+            error: { message: 'Edge Function returned a non-2xx status code', context: { status: 401 } }
+          })
+        }
+      }
+    }),
+    /Edge Function request failed with HTTP 401/
+  );
+  await assert.rejects(
+    createShiprocketOrder(order, {
       supabase: { functions: { invoke: async () => ({ data: {}, error: null }) } }
     }),
     /invalid response/

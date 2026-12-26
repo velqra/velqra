@@ -17,7 +17,13 @@ const createShiprocketOrder = async (
   });
 
   if (error) {
-    throw new Error(`Shiprocket Edge Function request failed: ${error.message}`);
+    const status = Number(error?.context?.status || error?.status);
+    const statusText = Number.isFinite(status) && status > 0
+      ? ` with HTTP ${status}`
+      : '';
+    throw new Error(
+      `Shiprocket Edge Function request failed${statusText}: ${error.message}`
+    );
   }
   if (!data || typeof data.status !== 'string') {
     throw new Error('Shiprocket Edge Function returned an invalid response');

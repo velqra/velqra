@@ -1,0 +1,7 @@
+{
+  "deno.enable": true,
+  "deno.enablePaths": [
+    "./frontend/supabase/functions"
+  ],
+  "deno.lint": true
+}

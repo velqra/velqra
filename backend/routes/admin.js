@@ -122,7 +122,6 @@ router.get('/stats', checkAdmin, async (req, res) => {
       stats: {
         totalOrders: orderCounts.all,
         pendingOrders: orderCounts.Pending,
-        confirmedOrders: orderCounts.Confirmed,
         shippedOrders: orderCounts.Shipped,
         deliveredOrders: orderCounts.Delivered,
         cancelledOrders: orderCounts.Cancelled,

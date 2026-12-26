@@ -30,10 +30,6 @@ services:
         value: https://velqra.co/api/payment/payu/callback
       - key: PAYU_REFUND_CALLBACK_URL
         value: https://velqra-31sl.onrender.com/api/payment/payu/refund-callback
-      - key: SHIPROCKET_SYNC_TOKEN
-        sync: false
-      - key: SHIPROCKET_WEBHOOK_TOKEN
-        sync: false
       - key: OTPFLOW_KEY
         sync: false
       - key: RESEND_API_KEY
@@ -54,6 +50,28 @@ services:
         value: v22.0
       - key: META_TEST_EVENT_CODE
         sync: false
+      - key: SHIPROCKET_EMAIL
+        sync: false
+      - key: SHIPROCKET_PASSWORD
+        sync: false
+      - key: SHIPROCKET_PICKUP_LOCATION
+        sync: false
+      - key: SHIPROCKET_PICKUP_PINCODE
+        sync: false
+      - key: SHIPROCKET_PACKAGE_LENGTH_CM
+        sync: false
+      - key: SHIPROCKET_PACKAGE_BREADTH_CM
+        sync: false
+      - key: SHIPROCKET_PACKAGE_HEIGHT_CM
+        sync: false
+      - key: SHIPROCKET_PACKAGE_WEIGHT_KG
+        sync: false
+      - key: SHIPROCKET_DEFAULT_EMAIL
+        sync: false
+      - key: SHIPROCKET_WEBHOOK_TOKEN
+        sync: false
+      - key: SHIPROCKET_API_URL
+        value: https://apiv2.shiprocket.in/v1/external
   - type: web
     name: atelimarket-frontend
     env: node

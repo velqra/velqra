@@ -41,7 +41,7 @@ In local development, the frontend uses relative `/api` and `/uploads` paths tha
 
 ## Security notes
 
-- Keep Supabase service-role, JWT, OTPFlow, Resend, PayU salt, and Shiprocket API credentials only in server or Supabase Edge Function secrets. Never use a `VITE_` variable for a private credential; browser bundles and requests are inspectable.
+- Keep Supabase service-role, JWT, OTPFlow, Resend, and PayU salt only in server or Supabase Edge Function secrets. Never use a `VITE_` variable for a private credential; browser bundles and requests are inspectable.
 - The production frontend calls the public backend origin directly. The backend origin is not a secret; keep Supabase service-role, JWT, and provider credentials only in backend/hosting secrets.
 - Keep `META_ACCESS_TOKEN` in backend/hosting secrets. Meta matching identifiers are SHA-256 hashed server-side, and no Meta Purchase event is sent unless the customer opts in.
 - The Supabase anon key and PayU merchant key/payment hash are public by design. Protect Supabase data with Row Level Security and keep all price, authorization, and payment verification decisions on the backend.
@@ -56,27 +56,8 @@ In local development, the frontend uses relative `/api` and `/uploads` paths tha
 ## Deployment
 
 - Render uses `backend/render.yaml` for the API and Node frontend web service. The frontend service serves the app and falls back to `index.html` for client-side routes such as `/product/:id`; production API and upload requests go directly to the backend origin. Provide the values marked `sync: false` in the Render dashboard, including Supabase, JWT, OTPFlow, Resend, and PayU settings; do not commit credentials.
-- For live Shiprocket fulfillment, create an API user in Shiprocket and store its email/password, the exact pickup-location name, pickup pincode, package dimensions/weight, fallback order email, and a random `SHIPROCKET_SYNC_TOKEN` in Supabase Edge Function secrets. Set the same `SHIPROCKET_SYNC_TOKEN` and a random `SHIPROCKET_WEBHOOK_TOKEN` in Render; do not put Shiprocket API credentials in Render or Vite variables. Apply `20261207000000_add_shiprocket_order_sync.sql`, `20261208000000_add_shiprocket_tracking_webhook.sql`, and `20261221000000_shiprocket_sync_outbox.sql` in order, then deploy `shiprocket-sync`. COD orders trigger synchronization after the saved order is created; online orders do so only after the backend verifies the captured PayU transaction. The function uses a database lock, saves provider IDs before courier assignment, retries recoverable errors, and reconciles ambiguous responses before retrying. It uses Shiprocket's recommended courier where returned, otherwise the first available serviceable courier (and filters out couriers that do not support COD); AWB and tracking details are then persisted.
-- Example setup (replace placeholders; do not commit real values):
-
-  ```powershell
-  $projectRef = "your-supabase-project-ref"
-  supabase secrets set --project-ref $projectRef `
-    "SHIPROCKET_EMAIL=api-user-email" `
-    "SHIPROCKET_PASSWORD=api-user-password" `
-    "SHIPROCKET_PICKUP_LOCATION=exact-pickup-location-name" `
-    "SHIPROCKET_PICKUP_PINCODE=pickup-pincode" `
-    "SHIPROCKET_PACKAGE_LENGTH_CM=length-cm" `
-    "SHIPROCKET_PACKAGE_BREADTH_CM=breadth-cm" `
-    "SHIPROCKET_PACKAGE_HEIGHT_CM=height-cm" `
-    "SHIPROCKET_PACKAGE_WEIGHT_KG=weight-kg" `
-    "SHIPROCKET_DEFAULT_EMAIL=store-email" `
-    "SHIPROCKET_SYNC_TOKEN=random-shared-token"
-  supabase functions deploy shiprocket-sync --project-ref $projectRef
-  ```
-
-  In Render, set the same random `SHIPROCKET_SYNC_TOKEN` and set `SHIPROCKET_WEBHOOK_TOKEN`. Configure Shiprocket's webhook URL as `https://velqra-31sl.onrender.com/api/fulfillment-events`; Shiprocket sends the webhook token in `x-api-key`. The webhook URL must return HTTP 200 and Shiprocket tracking events are deduplicated in Supabase.
-- For customer status emails, configure `RESEND_API_KEY` and verify `velqra.co` in Resend. Render uses `VELQRA <noreply@velqra.co>` as `EMAIL_FROM`. Shiprocket `Shipped` and `Delivered` webhook transitions trigger emails to the customer's account email, falling back to the delivery email. Customers can receive these at Gmail addresses; Gmail SMTP credentials are not needed.
+- Shiprocket sync runs from the backend immediately after an order is created. Set `SHIPROCKET_EMAIL`, `SHIPROCKET_PASSWORD`, `SHIPROCKET_PICKUP_LOCATION`, `SHIPROCKET_PICKUP_PINCODE`, package dimensions/weight, `SHIPROCKET_DEFAULT_EMAIL`, and `SHIPROCKET_WEBHOOK_TOKEN` in Render secrets. Apply `20261226020000_add_shiprocket_sync.sql`, then configure Shiprocket's webhook URL as `https://velqra-31sl.onrender.com/api/fulfillment-events` and send the webhook token in `x-api-key`. The backend saves Shiprocket order/shipment IDs, AWB, courier, tracking URL, label URL, and tracking status in the `orders` table.
+- For customer status emails, configure `RESEND_API_KEY` and verify `velqra.co` in Resend. Render uses `VELQRA <noreply@velqra.co>` as `EMAIL_FROM`. Customers can receive these at Gmail addresses; Gmail SMTP credentials are not needed.
 - Apply `20261209000000_add_return_refund_fee_breakdown.sql` before deploying the return-fee calculation. The server stores the returned-item subtotal, one ₹30 return shipping deduction, the online-only 2% PayU deduction, and the final refund amount; COD returns do not include the PayU fee.
 - To test the local frontend against the hosted API, temporarily add `http://localhost:10000` to the backend's `ALLOWED_ORIGINS` setting in Render. Remove it after testing.
 - Deploy `frontend` as the Vercel project root. Vercel builds to `dist` and rewrites client-side routes to `index.html`.

@@ -5,15 +5,14 @@ const isValidShiprocketWebhookToken = (providedToken, configuredToken) => {
       !providedToken || !configuredToken) {
     return false;
   }
-
   const provided = Buffer.from(providedToken);
   const configured = Buffer.from(configuredToken);
-  return provided.length === configured.length && crypto.timingSafeEqual(provided, configured);
+  return provided.length === configured.length &&
+    crypto.timingSafeEqual(provided, configured);
 };
 
-const normalizeShiprocketWebhook = (payload) => {
+const normalizeShiprocketWebhook = payload => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-
   const orderId = String(payload.order_id || '').trim();
   const shiprocketOrderId = String(payload.sr_order_id || '').trim();
   const status = String(payload.shipment_status || payload.current_status || '').trim().slice(0, 100);
@@ -21,7 +20,6 @@ const normalizeShiprocketWebhook = (payload) => {
       !/^\d+$/.test(shiprocketOrderId) || !status) {
     return null;
   }
-
   return {
     orderId,
     shiprocketOrderId,
@@ -33,7 +31,7 @@ const normalizeShiprocketWebhook = (payload) => {
   };
 };
 
-const mapShiprocketStatusToOrderStatus = (status) => {
+const mapShiprocketStatusToOrderStatus = status => {
   const normalized = String(status || '').trim().toUpperCase().replace(/[_-]+/g, ' ');
   if (['PICKED UP', 'SHIPPED', 'IN TRANSIT', 'OUT FOR DELIVERY', 'DELIVERY ATTEMPTED'].includes(normalized)) {
     return 'Shipped';
@@ -42,7 +40,7 @@ const mapShiprocketStatusToOrderStatus = (status) => {
   return null;
 };
 
-const getShiprocketWebhookEventId = (event) => crypto.createHash('sha256')
+const getShiprocketWebhookEventId = event => crypto.createHash('sha256')
   .update(JSON.stringify([
     event.orderId,
     event.shiprocketOrderId,
@@ -56,10 +54,10 @@ const getShiprocketWebhookEventId = (event) => crypto.createHash('sha256')
 
 const canApplyShiprocketOrderStatus = (currentStatus, nextStatus) => {
   if (nextStatus === 'Shipped') {
-    return ['Pending', 'Payment Verified', 'Confirmed', 'Shipped'].includes(currentStatus);
+    return ['Pending', 'Payment Verified', 'Shipped'].includes(currentStatus);
   }
   if (nextStatus === 'Delivered') {
-    return ['Pending', 'Payment Verified', 'Confirmed', 'Shipped', 'Delivered'].includes(currentStatus);
+    return ['Pending', 'Payment Verified', 'Shipped', 'Delivered'].includes(currentStatus);
   }
   return false;
 };

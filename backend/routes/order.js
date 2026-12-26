@@ -293,7 +293,7 @@ router.patch('/:id/status', async (req, res) => {
       });
     }
 
-    const validStatuses = ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'];
+    const validStatuses = ['Pending', 'Shipped', 'Delivered', 'Cancelled'];
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ 
         success: false, 

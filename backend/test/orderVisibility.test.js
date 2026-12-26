@@ -2,11 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { isAdminOrderVisible } = require('../utils/orderVisibility');
 
-test('shows COD orders created after customer OTP confirmation', () => {
+test('shows COD orders created after customer OTP verification', () => {
   assert.equal(isAdminOrderVisible({
     payment_method: 'cod',
-    status: 'Confirmed',
-    status_history: [{ status: 'Confirmed', updatedBy: 'Customer OTP' }]
+    status: 'Pending',
+    status_history: [{ status: 'Pending', updatedBy: 'Customer OTP' }]
   }), true);
   assert.equal(isAdminOrderVisible({
     payment_method: 'cod',
@@ -31,10 +31,9 @@ test('hides online orders until PayU confirms payment', () => {
 test('shows a paid online order through later status changes', () => {
   assert.equal(isAdminOrderVisible({
     payment_method: 'online',
-    status: 'Confirmed',
+    status: 'Payment Verified',
     status_history: [
-      { status: 'Payment Verified', updatedBy: 'PayU' },
-      { status: 'Confirmed', updatedBy: 'PayU' }
+      { status: 'Payment Verified', updatedBy: 'PayU' }
     ]
   }), true);
   assert.equal(isAdminOrderVisible({

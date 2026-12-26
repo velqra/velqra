@@ -21,11 +21,15 @@
 - Apply the migration to the target Supabase database before deploying the backend; it converts existing pending online reservations into stock holds.
 - Keep online stock holds until the order reaches a terminal state, as configured by this flow.
 
-## Confirmed order visibility and admin password
+## Admin password
 
-- Apply `frontend/supabase/migrations/20261209202200_confirmed_admin_orders.sql` after the stock migration and before deploying the updated backend.
-- COD orders are confirmed after customer OTP verification; online orders are confirmed only after PayU verifies payment. Unconfirmed online orders remain stored but are excluded from the Admin order list.
 - Admin password changes require the current password, except for the required initial-password setup.
+
+## Shiprocket reset
+
+- Apply `frontend/supabase/migrations/20261226030000_reset_shiprocket_sync.sql` to the test Supabase database before deploying the backend.
+- The reset migration removes any previous Shiprocket trigger, function, table, column, and index definitions, then recreates the current Shiprocket schema.
+- Configure Shiprocket credentials and package/pickup settings in Render secrets; do not commit secret values.
 
 ## Environment setup
 

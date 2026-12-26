@@ -164,18 +164,16 @@ const Order = {
     });
 
     const statusMap = {
-      'Confirmed': { icon: '✅', description: 'Your order has been confirmed by the seller' },
       'Shipped': { icon: '🚚', description: 'Your order has been shipped and is on the way' },
       'Delivered': { icon: '📦', description: 'Your order has been delivered successfully' }
     };
 
-    const statuses = ['Confirmed', 'Shipped', 'Delivered'];
+    const statuses = ['Shipped', 'Delivered'];
     let isCompleted = true;
     const createdDate = new Date(order.created_at);
 
     for (const status of statuses) {
       const isStatusCompleted = order.status === status || 
-        (status === 'Confirmed' && ['Shipped', 'Delivered'].includes(order.status)) ||
         (status === 'Shipped' && ['Delivered'].includes(order.status));
 
       if (!isStatusCompleted && isCompleted) {
@@ -192,8 +190,7 @@ const Order = {
 
       if (isStatusCompleted && !timestamp) {
         const baseTime = new Date(createdDate.getTime());
-        if (status === 'Confirmed') baseTime.setHours(baseTime.getHours() + 1);
-        else if (status === 'Shipped') baseTime.setHours(baseTime.getHours() + 24);
+        if (status === 'Shipped') baseTime.setHours(baseTime.getHours() + 24);
         else if (status === 'Delivered') baseTime.setHours(baseTime.getHours() + 48);
         timestamp = baseTime.toISOString();
       }
@@ -226,7 +223,6 @@ const Order = {
     const counts = {
       all: 0,
       Pending: 0,
-      Confirmed: 0,
       Shipped: 0,
       Delivered: 0,
       Cancelled: 0

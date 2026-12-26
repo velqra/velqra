@@ -11,10 +11,6 @@ const ORDER_STATUS_COPY = {
     title: 'Payment confirmed',
     message: 'Your payment has been confirmed. We are preparing your order.'
   },
-  Confirmed: {
-    title: 'Order confirmed',
-    message: 'Your order is confirmed and is being prepared.'
-  },
   'Payment Failed': {
     title: 'Payment unsuccessful',
     message: 'The payment for your order could not be completed. Please check your order page for next steps.'

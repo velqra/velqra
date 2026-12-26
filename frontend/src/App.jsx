@@ -2,7 +2,6 @@ import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Routes, Route, useNavigate, Link, useLocation, useParams, Navigate } from 'react-router-dom';
 import axios from 'axios';
-import { downloadOrderInvoice } from './services/api';
 import { captureTrafficAttribution, getTrafficAttribution } from './lib/trafficAttribution';
 import { API_BASE, BACKEND_ORIGIN } from './config/app';
 import {
@@ -18,7 +17,6 @@ import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { SITE_ORIGIN, updatePageSeo } from './lib/seo';
 import { getDemoReviewSummary, ReviewStars } from './components/reviewSummary';
 import DeliveryDashboard from './components/DeliveryDashboard';
-import DeliveryManagement from './components/DeliveryManagement';
 import velqraLogo from './assets/velqra-logo.jpg';
 
 const ProductReviewsModal = React.lazy(() => import('./components/ProductReviewsModal'));
@@ -30,19 +28,6 @@ const API_URL = API_BASE;
 const AUTH_URL = `${API_URL}/auth`;
 const DEFAULT_COUNTRY = { name: 'India', isoCode: 'IN', phonecode: '91' };
 const PRODUCTS_CACHE_KEY = 'velqra_products_cache_v2';
-const isShiprocketOrderRetryable = (order) => {
-  const shiprocketStatus = order.shiprocketStatus || 'not_created';
-  const isPaymentVerified = (order.paymentMethod || 'cod') !== 'online' ||
-    (Array.isArray(order.statusHistory) &&
-      order.statusHistory.some(entry =>
-        entry.status === 'Payment Verified' && entry.updatedBy === 'PayU'
-      ));
-  const canRetry = ['not_created', 'not_configured', 'failed', 'reconciliation_required'].includes(shiprocketStatus) ||
-    (shiprocketStatus === 'created' && !order.shiprocketAwb);
-  return ['Pending', 'Payment Verified', 'Confirmed'].includes(order.status) &&
-    canRetry &&
-    isPaymentVerified;
-};
 const EXCHANGE_RATES_CACHE_KEY = 'velqra_exchange_rates';
 const ADMIN_SETUP_CACHE_KEY = 'velqra_admin_setup_complete';
 const EXCHANGE_RATE_API_URL = 'https://api.frankfurter.dev/v2/rates';
@@ -83,88 +68,6 @@ const getPayUPaymentUrl = (value) => {
     throw new Error('Invalid payment gateway URL');
   }
   return paymentUrl.href;
-};
-const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, character => ({
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;'
-})[character]);
-const isVerifiedOnlineOrder = (order) =>
-  order?.paymentMethod === 'online' &&
-  Array.isArray(order.statusHistory) &&
-  order.statusHistory.some(entry =>
-    entry?.status === 'Payment Verified' && entry?.updatedBy === 'PayU'
-  );
-const canPrintShippingLabel = (order) =>
-  isVerifiedOnlineOrder(order) ||
-  (order?.paymentMethod === 'cod' &&
-    ['Confirmed', 'Shipped', 'Delivered'].includes(order.status));
-const getShippingLabelHtml = (order) => {
-  const delivery = order.delivery || {};
-  const isCOD = order.paymentMethod === 'cod';
-  const addressLines = [
-    delivery.address,
-    delivery.landmark,
-    [delivery.city, delivery.state].filter(Boolean).join(', '),
-    delivery.pincode,
-    delivery.country
-  ].filter(Boolean);
-  const items = (order.items || []).map(item =>
-    `<li><span>${escapeHtml(item.name || 'Product')}</span><strong>×${escapeHtml(item.qty || 1)}</strong></li>`
-  ).join('');
-
-  return `<!doctype html>
-    <html lang="en">
-      <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>VELQRA shipping label</title>
-        <style>
-          @page { size: 4in 6in; margin: 0.18in; }
-          * { box-sizing: border-box; }
-          body { margin: 0; color: #17211d; font: 14px Arial, sans-serif; }
-          .label { min-height: 5.64in; border: 1px solid #263d32; padding: 14px; }
-          header { display: flex; align-items: center; gap: 12px; padding-bottom: 10px; border-bottom: 2px solid #173b32; }
-          .logo { width: 58px; height: 52px; object-fit: contain; }
-          .brand { color: #173b32; font-size: 19px; font-weight: 800; letter-spacing: 2px; }
-          .brand small { display: block; margin-top: 3px; color: #58665f; font-size: 9px; letter-spacing: 1px; }
-          .section { margin-top: 15px; }
-          .eyebrow { color: #53645b; font-size: 9px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; }
-          .name { margin: 5px 0; font-size: 21px; font-weight: 800; overflow-wrap: anywhere; }
-          .phone { font-size: 18px; font-weight: 700; }
-          .address { margin-top: 5px; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
-          .order { display: flex; justify-content: space-between; gap: 8px; border-top: 1px dashed #829087; border-bottom: 1px dashed #829087; margin-top: 14px; padding: 9px 0; font-size: 10px; }
-          ul { margin: 9px 0 0; padding: 0; list-style: none; }
-          li { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; font-size: 11px; }
-          li span { overflow-wrap: anywhere; }
-          .paid { margin-top: 8px; color: #166534; font-size: 10px; font-weight: 700; text-transform: uppercase; }
-          @media screen { body { width: 4in; padding: 12px; background: #e5e7eb; } .label { background: white; } }
-        </style>
-      </head>
-      <body>
-        <main class="label">
-          <header>
-            <img class="logo" src="${escapeHtml(new URL(velqraLogo, window.location.href).href)}" alt="VELQRA logo">
-            <div class="brand">VELQRA<small>DELIVERY LABEL</small></div>
-          </header>
-          <section class="section">
-            <div class="eyebrow">Ship to</div>
-            <div class="name">${escapeHtml(delivery.fullName || 'Customer')}</div>
-            <div class="phone">${escapeHtml(delivery.phone || '')}</div>
-            <div class="address">${addressLines.map(escapeHtml).join('<br>')}</div>
-            ${delivery.alternatePhone ? `<div class="address">Alternate: ${escapeHtml(delivery.alternatePhone)}</div>` : ''}
-          </section>
-          <div class="order">
-            <span>ORDER #${escapeHtml(String(order._id || order.id || '').slice(-8).toUpperCase())}</span>
-            <span>${isCOD ? 'CASH ON DELIVERY' : 'ONLINE · PAID'}</span>
-          </div>
-          <ul>${items}</ul>
-          ${isCOD ? '' : '<div class="paid">Payment verified by PayU</div>'}
-        </main>
-      </body>
-    </html>`;
 };
 const requireLoginResponse = (data) => {
   if (!data || typeof data !== 'object' || data.success !== true ||
@@ -2817,7 +2720,6 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
   const [error, setError] = useState('');
   const [guestOrderId] = useState(() => new URLSearchParams(window.location.search).get('guestOrder') || '');
   const [isGuestOrder, setIsGuestOrder] = useState(false);
-  const [invoiceLoadingId, setInvoiceLoadingId] = useState(null);
   const [returnModalOrder, setReturnModalOrder] = useState(null);
   const [paymentCheckingId, setPaymentCheckingId] = useState(null);
   const [pendingPaymentTxnId, setPendingPaymentTxnId] = useState('');
@@ -2912,17 +2814,6 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
     }
   };
 
-  const handleInvoiceDownload = async orderId => {
-    setInvoiceLoadingId(orderId);
-    try {
-      await downloadOrderInvoice(orderId);
-    } catch (downloadError) {
-      window.alert(downloadError.message || 'Could not download invoice');
-    } finally {
-      setInvoiceLoadingId(null);
-    }
-  };
-
   useEffect(() => {
     fetchOrders();
   }, []);
@@ -2967,7 +2858,6 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
     if (paymentMethod === 'cod') {
       const styles = {
         'Pending': 'bg-yellow-100 text-yellow-700',
-        'Confirmed': 'bg-blue-100 text-blue-700',
         'Shipped': 'bg-purple-100 text-purple-700',
         'Delivered': 'bg-green-100 text-green-700',
         'Return Requested': 'bg-amber-100 text-amber-700',
@@ -2979,7 +2869,6 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
         'Payment Verification Pending': 'bg-orange-100 text-orange-700',
         'Payment Verified': 'bg-green-100 text-green-700',
         'Payment Failed': 'bg-red-100 text-red-700',
-        'Confirmed': 'bg-blue-100 text-blue-700',
         'Shipped': 'bg-purple-100 text-purple-700',
         'Delivered': 'bg-green-100 text-green-700',
         'Return Requested': 'bg-amber-100 text-amber-700',
@@ -2995,7 +2884,7 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
 
     const canCancelOrder = (order) => {
     if (order.status === 'Delivered' || order.status === 'Cancelled') return false;
-    if (order.status === 'Shipped' || order.status === 'Confirmed' || order.status === 'Payment Verified') return false;
+    if (order.status === 'Shipped' || order.status === 'Payment Verified') return false;
     if (order.paymentMethod === 'cod' && order.status === 'Pending') return true;
     if (order.paymentMethod === 'online' && (order.status === 'Payment Verification Pending' || order.status === 'Payment Failed')) return true;
     return false;
@@ -3131,9 +3020,6 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
             const statusDisplay = getStatusDisplay(order.status, order.paymentMethod);
             const statusBadgeClass = getStatusBadge(order.status, order.paymentMethod);
             const isCancellable = canCancelOrder(order);
-            const invoiceAvailable = order.status === 'Delivered' ||
-              (order.statusHistory || []).some(entry => entry?.status === 'Delivered');
-            
             return (
               <div key={order._id} className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition p-6">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -3178,16 +3064,6 @@ const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
                       <Link to={`/orders/track/${order._id}`} className="bg-[#0B3C5D] text-white px-5 py-2 rounded-xl text-sm font-bold hover:bg-[#07263b] transition text-center whitespace-nowrap">
                         {t('Track Order')} →
                       </Link>
-                    )}
-                    {!isGuestOrder && invoiceAvailable && (
-                      <button
-                        type="button"
-                        onClick={() => handleInvoiceDownload(order._id)}
-                        disabled={invoiceLoadingId === order._id}
-                        className="bg-emerald-50 text-emerald-700 px-4 py-2 rounded-xl text-sm font-bold hover:bg-emerald-100 transition whitespace-nowrap disabled:opacity-50"
-                      >
-                        {invoiceLoadingId === order._id ? t('Preparing PDF...') : t('Download Invoice PDF')}
-                      </button>
                     )}
                     {!isGuestOrder && isCancellable && (
                       <button onClick={() => handleCancelOrder(order._id)} className="bg-red-50 text-red-600 px-4 py-2 rounded-xl text-sm font-bold hover:bg-red-100 transition whitespace-nowrap">
@@ -3313,8 +3189,6 @@ const OrderTracking = () => {
     const styles = {
       'Order Placed': 'bg-orange-100 text-orange-700',
       'Payment Verification Pending': 'bg-yellow-100 text-yellow-700',
-      'Order Confirmed': 'bg-yellow-100 text-yellow-700',
-      'Confirmed': 'bg-yellow-100 text-yellow-700',
       'Payment Verified': 'bg-green-100 text-green-700',
       'Shipped': 'bg-blue-100 text-blue-700',
       'Delivered': 'bg-green-100 text-green-700',
@@ -3373,6 +3247,34 @@ const OrderTracking = () => {
           </div>
         </div>
       </div>
+
+      {tracking.shiprocketTrackingStatus && (
+        <div className="bg-white rounded-2xl shadow-md p-5 mb-6 border border-slate-100">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Shiprocket tracking</p>
+              <p className="mt-1 text-sm font-bold text-slate-800">{tracking.shiprocketTrackingStatus}</p>
+              {(tracking.shiprocketAwb || tracking.shiprocketCourier) && (
+                <p className="mt-1 text-xs text-slate-500">
+                  {tracking.shiprocketAwb ? `AWB: ${tracking.shiprocketAwb}` : ''}
+                  {tracking.shiprocketAwb && tracking.shiprocketCourier ? ' · ' : ''}
+                  {tracking.shiprocketCourier ? `Courier: ${tracking.shiprocketCourier}` : ''}
+                </p>
+              )}
+            </div>
+            {tracking.shiprocketTrackingUrl && (
+              <a
+                href={tracking.shiprocketTrackingUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-xl bg-[#0B3C5D] px-4 py-2 text-sm font-bold text-white"
+              >
+                Track with Shiprocket
+              </a>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="bg-white rounded-2xl shadow-md p-6 mb-6 border border-slate-100">
         <h3 className="font-bold text-lg text-slate-800 mb-6 flex items-center gap-2">
@@ -4178,9 +4080,6 @@ export default function App() {
   const [returnRequests, setReturnRequests] = useState([]);
   const [returnsLoading, setReturnsLoading] = useState(false);
   const [verifyingPaymentId, setVerifyingPaymentId] = useState(null);
-  const [syncingShiprocket, setSyncingShiprocket] = useState(false);
-  const [shiprocketSyncMessage, setShiprocketSyncMessage] = useState('');
-  const [retryingShiprocketOrderId, setRetryingShiprocketOrderId] = useState(null);
   const [updatingReturnId, setUpdatingReturnId] = useState(null);
 
   const updateProductReviewSummary = (productId, summary) => {
@@ -4511,7 +4410,9 @@ export default function App() {
       return;
     }
 
-    const orderStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Confirmed';
+    const orderStatus = paymentMethod === 'online'
+      ? 'Payment Verification Pending'
+      : 'Pending';
     const deliveryCharge = calculateDeliveryCharge();
     const promoDiscountAmount = appliedPromo
       ? Math.round(totalCartPrice * (appliedPromo.discount / 100))
@@ -5374,103 +5275,6 @@ export default function App() {
       showToast(error.response?.data?.message || error.message || 'Unable to verify payment', 'error');
     } finally {
       setVerifyingPaymentId(null);
-    }
-  };
-
-  const handleSyncShiprocketOrders = async () => {
-    const token = sessionStorage.getItem('velqra_user_token');
-    if (!token) return showToast('Admin login required', 'error');
-
-    setSyncingShiprocket(true);
-    setShiprocketSyncMessage('');
-    try {
-      const { data } = await axios.post(
-        `${API_URL}/admin/orders/shiprocket/sync-pending`,
-        {},
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!data.success) throw new Error(data.message || 'Shiprocket sync failed');
-
-      const firstFailure = data.failedOrders?.[0];
-      setShiprocketSyncMessage(
-        `Shiprocket sync complete: ${data.createdOrders} created, ${data.failedOrderCount} failed, ${data.skippedOrders} skipped.` +
-        (firstFailure ? ` First failure (#${firstFailure.id.slice(-6).toUpperCase()}): ${firstFailure.error}` : '')
-      );
-      await fetchOrders();
-    } catch (error) {
-      setShiprocketSyncMessage(error.response?.data?.message || error.message || 'Could not sync orders to Shiprocket.');
-    } finally {
-      setSyncingShiprocket(false);
-    }
-  };
-
-  const handleRetryShiprocketOrder = async (orderId) => {
-    const token = sessionStorage.getItem('velqra_user_token');
-    if (!token) return showToast('Admin login required', 'error');
-
-    setRetryingShiprocketOrderId(orderId);
-    try {
-      const { data } = await axios.post(
-        `${API_URL}/admin/orders/${orderId}/shiprocket/retry`,
-        {},
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!data.success) throw new Error(data.message || 'Shiprocket retry failed');
-
-      setOrders(current => current.map(order => order._id === orderId
-        ? {
-            ...order,
-            shiprocketStatus: data.shiprocketStatus,
-            shiprocketOrderId: data.shiprocketOrderId,
-            shiprocketShipmentId: data.shiprocketShipmentId
-          }
-        : order
-      ));
-      showToast(data.shiprocketStatus === 'created'
-        ? 'Order synced to Shiprocket successfully'
-        : `Shiprocket status: ${data.shiprocketStatus}`, 'success');
-      await fetchOrders();
-    } catch (error) {
-      showToast(
-        error.response?.data?.error ||
-        error.response?.data?.message ||
-        error.message ||
-        'Could not retry Shiprocket order',
-        'error'
-      );
-    } finally {
-      setRetryingShiprocketOrderId(null);
-    }
-  };
-
-  const handlePrintShippingLabel = async (order) => {
-    const printWindow = window.open('', '_blank', 'width=640,height=900');
-    if (!printWindow) {
-      showToast('Allow pop-ups to print the shipping label.', 'error');
-      return;
-    }
-
-    try {
-      printWindow.opener = null;
-      printWindow.document.open();
-      printWindow.document.write(getShippingLabelHtml(order));
-      printWindow.document.close();
-
-      const logo = printWindow.document.querySelector('.logo');
-      if (!logo.complete) {
-        await new Promise((resolve, reject) => {
-          logo.addEventListener('load', resolve, { once: true });
-          logo.addEventListener('error', reject, { once: true });
-        });
-      }
-      if (!logo.naturalWidth) throw new Error('VELQRA logo could not be loaded');
-
-      printWindow.onafterprint = () => printWindow.close();
-      printWindow.focus();
-      printWindow.print();
-    } catch (error) {
-      printWindow.close();
-      showToast(error.message || 'Could not prepare the shipping label.', 'error');
     }
   };
 
@@ -7035,34 +6839,14 @@ export default function App() {
                   </div>
 
                   <div className="lg:col-span-2 space-y-6">
-                    <DeliveryManagement
-                      orders={orders}
-                      returnRequests={returnRequests}
-                      onOrderUpdated={updatedOrder => setOrders(current => current.map(order =>
-                        order._id === updatedOrder._id ? { ...order, ...updatedOrder } : order
-                      ))}
-                    />
                     {/* Orders Table */}
                     <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
                       <div className="px-4 py-4 border-b border-slate-100 flex items-center justify-between">
                         <h3 className="font-extrabold text-base text-slate-800">📦 Orders</h3>
                         <div className="flex items-center gap-3">
                           <span className="text-[10px] font-bold uppercase text-slate-400">{orders.length} total</span>
-                          <button
-                            type="button"
-                            onClick={handleSyncShiprocketOrders}
-                            disabled={syncingShiprocket || ordersLoading}
-                            className="rounded-lg bg-[#0B3C5D] px-3 py-2 text-[10px] font-bold text-white hover:bg-[#07263b] disabled:opacity-50"
-                          >
-                            {syncingShiprocket ? 'Syncing Shiprocket…' : 'Sync eligible orders'}
-                          </button>
                         </div>
                       </div>
-                      {shiprocketSyncMessage && (
-                        <p role="status" className="border-b border-slate-100 bg-slate-50 px-4 py-3 text-xs text-slate-700">
-                          {shiprocketSyncMessage}
-                        </p>
-                      )}
                       <div className="overflow-x-auto">
                         <table className="w-full text-left border-collapse">
                           <thead>
@@ -7106,88 +6890,14 @@ export default function App() {
                                       order.status === 'Shipped' ? 'bg-purple-100 text-purple-700' :
                                       order.status === 'Payment Verified' ? 'bg-green-100 text-green-700' :
                                       order.status === 'Payment Verification Pending' ? 'bg-orange-100 text-orange-700' :
-                                      order.status === 'Confirmed' ? 'bg-blue-100 text-blue-700' :
                                       order.status === 'Pending' ? 'bg-yellow-100 text-yellow-700' :
                                       'bg-slate-100 text-slate-700'
                                     }`}>
                                       {order.status === 'Payment Verification Pending' ? '⏳ Payment Pending' : order.status}
                                     </span>
-                                    <div className={`mt-1 text-[10px] font-semibold ${
-                                      order.shiprocketStatus === 'created' ? 'text-emerald-700' :
-                                      order.shiprocketStatus === 'failed' ? 'text-red-600' :
-                                      'text-slate-500'
-                                    }`}>
-                                      Shiprocket: {order.shiprocketStatus || 'not_created'}
-                                    </div>
-                                    {order.shiprocketOrderId && (
-                                      <div className="mt-1 text-[10px] text-slate-500">
-                                        SR Order: {order.shiprocketOrderId}
-                                      </div>
-                                    )}
-                                    {order.shiprocketShipmentId && (
-                                      <div className="text-[10px] text-slate-500">
-                                        Shipment: {order.shiprocketShipmentId}
-                                      </div>
-                                    )}
-                                    {order.shiprocketAwb && (
-                                      <div className="text-[10px] text-slate-500">
-                                        AWB: {order.shiprocketAwb}
-                                      </div>
-                                    )}
-                                    {order.shiprocketCourier && (
-                                      <div className="text-[10px] text-slate-500">
-                                        Courier: {order.shiprocketCourier}
-                                      </div>
-                                    )}
-                                    {order.shiprocketTrackingStatus && (
-                                      <div className="text-[10px] text-slate-500">
-                                        Tracking: {order.shiprocketTrackingStatus}
-                                      </div>
-                                    )}
-                                    {order.shiprocketTrackingUrl && (
-                                      <a
-                                        href={order.shiprocketTrackingUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="mt-1 inline-block text-[10px] font-bold text-blue-700 underline"
-                                      >
-                                        Track shipment
-                                      </a>
-                                    )}
-                                    {order.shiprocketError && (
-                                      <p className="mt-1 max-w-56 break-words text-[10px] text-red-600">
-                                        {order.shiprocketError}
-                                      </p>
-                                    )}
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">
-                                      {isShiprocketOrderRetryable(order) && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleRetryShiprocketOrder(order._id)}
-                                          disabled={
-                                            retryingShiprocketOrderId === order._id ||
-                                            syncingShiprocket
-                                          }
-                                          className="rounded-lg bg-[#0B3C5D] px-2 py-1 text-[10px] font-bold text-white disabled:opacity-50"
-                                        >
-                                          {retryingShiprocketOrderId === order._id
-                                            ? 'Retrying Shiprocket…'
-                                            : order.shiprocketStatus === 'not_created'
-                                              ? 'Sync Shiprocket'
-                                              : 'Retry Shiprocket'}
-                                        </button>
-                                      )}
-                                      {canPrintShippingLabel(order) && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handlePrintShippingLabel(order)}
-                                          className="rounded-lg bg-[#173b32] px-2 py-1 text-[10px] font-bold text-white"
-                                        >
-                                          Print shipping label
-                                        </button>
-                                      )}
                                       {order.paymentMethod === 'online' &&
                                         order.status === 'Payment Verification Pending' && order.referenceId && (
                                           <button
@@ -7204,11 +6914,25 @@ export default function App() {
                                         onChange={(e) => handleOrderStatusChange(order._id, e.target.value)}
                                         className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold"
                                       >
-                                        <option value="Confirmed">Confirmed</option>
                                         <option value="Shipped">Shipped</option>
                                         <option value="Delivered">Delivered</option>
                                         <option value="Cancelled">Cancelled</option>
                                       </select>
+                                      {order.shiprocketLabelUrl && (
+                                        <a
+                                          href={order.shiprocketLabelUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="rounded-lg bg-[#173b32] px-2 py-1 text-[10px] font-bold text-white"
+                                        >
+                                          Open shipping label
+                                        </a>
+                                      )}
+                                      {order.shiprocketAwb && (
+                                        <span className="text-[10px] text-slate-500">
+                                          AWB: {order.shiprocketAwb}
+                                        </span>
+                                      )}
                                     </div>
                                   </td>
                                 </tr>

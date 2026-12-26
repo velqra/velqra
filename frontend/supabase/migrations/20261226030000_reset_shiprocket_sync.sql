@@ -1,14 +1,54 @@
-alter table public.orders
-  add column if not exists shiprocket_attempt_count integer not null default 0,
-  add column if not exists shiprocket_last_attempt_at timestamptz,
-  add column if not exists shiprocket_next_retry_at timestamptz,
-  add column if not exists shiprocket_tracking_url text;
+begin;
 
-create index if not exists orders_shiprocket_retry_idx
+drop trigger if exists trg_shiprocket_order_change on public.orders;
+
+drop function if exists public.handle_shiprocket_order_change() cascade;
+drop function if exists public.enqueue_shiprocket_sync(uuid, boolean, boolean) cascade;
+drop function if exists public.claim_shiprocket_sync(uuid, boolean, boolean) cascade;
+drop function if exists public.claim_shiprocket_sync(uuid) cascade;
+drop function if exists public.process_shiprocket_webhook(text, uuid, text, text, text, text, text) cascade;
+
+drop table if exists public.shiprocket_webhook_events cascade;
+
+alter table public.orders
+  drop column if exists shiprocket_status,
+  drop column if exists shiprocket_order_id,
+  drop column if exists shiprocket_shipment_id,
+  drop column if exists shiprocket_error,
+  drop column if exists shiprocket_tracking_status,
+  drop column if exists shiprocket_tracking_updated_at,
+  drop column if exists shiprocket_awb,
+  drop column if exists shiprocket_courier,
+  drop column if exists shiprocket_tracking_url,
+  drop column if exists shiprocket_label_url,
+  drop column if exists shiprocket_attempt_count,
+  drop column if exists shiprocket_last_attempt_at,
+  drop column if exists shiprocket_next_retry_at;
+
+alter table public.orders
+  add column shiprocket_status text not null default 'not_created',
+  add column shiprocket_order_id text,
+  add column shiprocket_shipment_id text,
+  add column shiprocket_error text,
+  add column shiprocket_tracking_status text,
+  add column shiprocket_tracking_updated_at timestamptz,
+  add column shiprocket_awb text,
+  add column shiprocket_courier text,
+  add column shiprocket_tracking_url text,
+  add column shiprocket_label_url text,
+  add column shiprocket_attempt_count integer not null default 0,
+  add column shiprocket_last_attempt_at timestamptz,
+  add column shiprocket_next_retry_at timestamptz;
+
+create unique index orders_shiprocket_order_id_unique_idx
+  on public.orders (shiprocket_order_id)
+  where shiprocket_order_id is not null;
+
+create index orders_shiprocket_retry_idx
   on public.orders (shiprocket_status, shiprocket_next_retry_at)
   where shiprocket_status in ('not_created', 'failed', 'reconciliation_required', 'created');
 
-create table if not exists public.shiprocket_webhook_events (
+create table public.shiprocket_webhook_events (
   event_id text primary key check (event_id ~ '^[0-9a-f]{64}$'),
   received_at timestamptz not null default now()
 );
@@ -17,11 +57,7 @@ alter table public.shiprocket_webhook_events enable row level security;
 revoke all on public.shiprocket_webhook_events from public, anon, authenticated;
 grant all on public.shiprocket_webhook_events to service_role;
 
-create or replace function public.claim_shiprocket_sync(
-  p_order_id uuid,
-  p_retry boolean default false,
-  p_force boolean default false
-)
+create function public.claim_shiprocket_sync(p_order_id uuid)
 returns jsonb
 language plpgsql
 security definer
@@ -29,8 +65,6 @@ set search_path = public, pg_temp
 as $$
 declare
   v_order public.orders;
-  v_online_verified boolean := false;
-  v_recovery_required boolean := false;
 begin
   select * into v_order
     from public.orders
@@ -40,33 +74,11 @@ begin
     return jsonb_build_object('status', 'not_found');
   end if;
 
-  if v_order.shiprocket_status = 'processing' and
-     v_order.shiprocket_last_attempt_at > now() - interval '2 minutes' then
-    return jsonb_build_object('status', 'processing');
-  end if;
-
-  if v_order.payment_method = 'online' then
-    select exists (
-      select 1
-        from jsonb_array_elements(
-          case when jsonb_typeof(v_order.status_history) = 'array'
-            then v_order.status_history else '[]'::jsonb end
-        ) as entry
-        where entry->>'status' = 'Payment Verified'
-          and entry->>'updatedBy' = 'PayU'
-    ) into v_online_verified;
-  end if;
-
-  if v_order.status not in ('Pending', 'Payment Verified', 'Confirmed') or
-     (v_order.payment_method = 'online' and not v_online_verified) or
-     v_order.payment_method not in ('cod', 'online') then
-    return jsonb_build_object('status', 'not_eligible');
-  end if;
-
   if v_order.shiprocket_order_id is not null and
      v_order.shiprocket_shipment_id is not null and
-     v_order.shiprocket_awb is not null then
-    if v_order.shiprocket_status = 'processing' then
+     v_order.shiprocket_awb is not null and
+     v_order.shiprocket_label_url is not null then
+    if v_order.shiprocket_status is distinct from 'created' then
       update public.orders
         set shiprocket_status = 'created',
             shiprocket_next_retry_at = null,
@@ -77,24 +89,19 @@ begin
     return jsonb_build_object(
       'status', 'created',
       'orderId', v_order.shiprocket_order_id,
-      'shipmentId', v_order.shiprocket_shipment_id
+      'shipmentId', v_order.shiprocket_shipment_id,
+      'awb', v_order.shiprocket_awb,
+      'courier', v_order.shiprocket_courier,
+      'trackingUrl', v_order.shiprocket_tracking_url,
+      'labelUrl', v_order.shiprocket_label_url
     );
   end if;
 
-  if not p_retry and v_order.shiprocket_status not in ('not_created', 'not_configured') then
-    return jsonb_build_object('status', coalesce(v_order.shiprocket_status, 'not_created'));
-  end if;
-  if p_retry and v_order.shiprocket_status not in (
-      'not_created', 'not_configured', 'failed', 'reconciliation_required', 'created', 'processing'
-    ) then
-    return jsonb_build_object('status', coalesce(v_order.shiprocket_status, 'not_created'));
-  end if;
-  if not p_force and v_order.shiprocket_next_retry_at is not null and
-     v_order.shiprocket_next_retry_at > now() then
-    return jsonb_build_object('status', 'retry_scheduled');
+  if v_order.shiprocket_status = 'processing' and
+     v_order.shiprocket_last_attempt_at > now() - interval '2 minutes' then
+    return jsonb_build_object('status', 'processing');
   end if;
 
-  v_recovery_required := v_order.shiprocket_status in ('reconciliation_required', 'processing');
   update public.orders
     set shiprocket_status = 'processing',
         shiprocket_attempt_count = shiprocket_attempt_count + 1,
@@ -107,13 +114,12 @@ begin
 
   return jsonb_build_object(
     'status', 'claimed',
-    'recoveryRequired', v_recovery_required,
     'order', to_jsonb(v_order)
   );
 end;
 $$;
 
-create or replace function public.process_shiprocket_webhook(
+create function public.process_shiprocket_webhook(
   p_event_id text,
   p_order_id uuid,
   p_shiprocket_order_id text,
@@ -144,7 +150,10 @@ begin
     return jsonb_build_object('status', 'duplicate');
   end if;
 
-  select * into v_order from public.orders where id = p_order_id for update;
+  select * into v_order
+    from public.orders
+    where id = p_order_id
+    for update;
   if not found or v_order.shiprocket_order_id is distinct from p_shiprocket_order_id then
     return jsonb_build_object('status', 'ignored');
   end if;
@@ -162,8 +171,11 @@ begin
     select exists (
       select 1
         from jsonb_array_elements(
-          case when jsonb_typeof(v_order.status_history) = 'array'
-            then v_order.status_history else '[]'::jsonb end
+          case
+            when jsonb_typeof(v_order.status_history) = 'array'
+              then v_order.status_history
+            else '[]'::jsonb
+          end
         ) as entry
         where entry->>'status' = 'Payment Verified'
           and entry->>'updatedBy' = 'PayU'
@@ -175,10 +187,10 @@ begin
   v_status_changed := coalesce(
     v_paid and (
       (v_next_status = 'Shipped' and v_order.status in (
-        'Pending', 'Payment Verified', 'Confirmed', 'Shipped'
+        'Pending', 'Payment Verified', 'Shipped'
       )) or
       (v_next_status = 'Delivered' and v_order.status in (
-        'Pending', 'Payment Verified', 'Confirmed', 'Shipped', 'Delivered'
+        'Pending', 'Payment Verified', 'Shipped', 'Delivered'
       ))
     ) and v_next_status is distinct from v_order.status,
     false
@@ -217,7 +229,11 @@ begin
 end;
 $$;
 
-revoke all on function public.claim_shiprocket_sync(uuid, boolean, boolean) from public, anon, authenticated;
-revoke all on function public.process_shiprocket_webhook(text, uuid, text, text, text, text, text) from public, anon, authenticated;
-grant execute on function public.claim_shiprocket_sync(uuid, boolean, boolean) to service_role;
-grant execute on function public.process_shiprocket_webhook(text, uuid, text, text, text, text, text) to service_role;
+revoke all on function public.claim_shiprocket_sync(uuid) from public, anon, authenticated;
+revoke all on function public.process_shiprocket_webhook(text, uuid, text, text, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.claim_shiprocket_sync(uuid) to service_role;
+grant execute on function public.process_shiprocket_webhook(text, uuid, text, text, text, text, text)
+  to service_role;
+
+commit;

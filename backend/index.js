@@ -11,7 +11,6 @@ const WebSocket = require('ws');
 const axios = require('axios');
 const multer = require('multer');
 const crypto = require('crypto');
-const { generateInvoicePdf } = require('./utils/invoice');
 const {
   createPayuCommandHash,
   createPayuRefundForm,
@@ -22,15 +21,11 @@ const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
 const { createShiprocketOrder, getShiprocketErrorMessage } = require('./utils/shiprocket');
 const {
-  isAdminShiprocketRetryCandidate,
-  isAutoShiprocketSyncCandidate
-} = require('./utils/fulfillmentSync');
-const { calculateReturnRefund } = require('./utils/returnRefund');
-const {
   isValidShiprocketWebhookToken,
   normalizeShiprocketWebhook,
   getShiprocketWebhookEventId
 } = require('./utils/shiprocketWebhook');
+const { calculateReturnRefund } = require('./utils/returnRefund');
 const {
   isDeliveryAssignableOrder,
   canDriverDeliverOrder,
@@ -685,62 +680,6 @@ app.put('/api/admin/phone', requireAdmin, async (req, res) => {
   }
 });
 
-app.get('/api/admin/delivery-persons', requireAdmin, async (req, res) => {
-  try {
-    const { data, error } = await supabase
-      .from('users')
-      .select('id, name, email, phone, created_at')
-      .eq('role', 'delivery')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    res.json({ success: true, deliveryPersons: data || [] });
-  } catch (error) {
-    console.error('Delivery-person list error:', error.code || 'database error');
-    res.status(500).json({ success: false, message: 'Could not load delivery accounts' });
-  }
-});
-
-app.post('/api/admin/delivery-persons', requireAdmin, async (req, res) => {
-  try {
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const phone = normalizeIndianPhone(req.body?.phone);
-    const password = req.body?.password;
-
-    if (!name || name.length > 100) {
-      return res.status(400).json({ success: false, message: 'Enter a name of up to 100 characters' });
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
-      return res.status(400).json({ success: false, message: 'Enter a valid email address' });
-    }
-    if (!/^[6-9]\d{9}$/.test(phone || '')) {
-      return res.status(400).json({ success: false, message: 'Enter a valid 10-digit mobile number' });
-    }
-    if (typeof password !== 'string' || Buffer.byteLength(password, 'utf8') < 12 ||
-        Buffer.byteLength(password, 'utf8') > 72) {
-      return res.status(400).json({ success: false, message: 'Initial password must be 12-72 bytes long' });
-    }
-
-    const { data, error } = await supabase.from('users').insert({
-      name,
-      email,
-      phone,
-      password: await bcrypt.hash(password, 12),
-      role: 'delivery',
-      is_verified: true
-    }).select('id, name, email, phone, role, created_at').single();
-
-    if (error?.code === '23505') {
-      return res.status(409).json({ success: false, message: 'An account already uses this email or mobile number' });
-    }
-    if (error) throw error;
-    res.status(201).json({ success: true, deliveryPerson: data });
-  } catch (error) {
-    console.error('Delivery-person creation error:', error.code || 'database error');
-    res.status(500).json({ success: false, message: 'Could not create the delivery account' });
-  }
-});
-
 const requireAuth = async (req, res, next) => {
   try {
     const token = req.headers.authorization?.split(' ')[1];
@@ -880,6 +819,7 @@ const formatOrder = (order, includeAttribution = false) => {
     shiprocketAwb: order.shiprocket_awb || null,
     shiprocketCourier: order.shiprocket_courier || null,
     shiprocketTrackingUrl: order.shiprocket_tracking_url || null,
+    shiprocketLabelUrl: order.shiprocket_label_url || null,
     deliveryPersonId: order.delivery_person_id || null,
     createdAt: order.created_at, updatedAt: order.updated_at
   };
@@ -897,37 +837,73 @@ const formatOrder = (order, includeAttribution = false) => {
   return formattedOrder;
 };
 
-const isOnlinePaymentVerified = (order) => {
-  if ((order.payment_method || 'cod') !== 'online') return true;
-  return hasPayuPaymentConfirmation(order);
-};
-
-const isShiprocketEligibleOrder = (order) => Boolean(order) &&
-  !['Cancelled', 'Payment Failed'].includes(order.status) &&
-  isOnlinePaymentVerified(order);
-
-const syncOrderToShiprocket = async (order, { retry = false, force = false } = {}) => {
-  if (!isShiprocketEligibleOrder(order)) return { status: 'not_eligible' };
+const syncOrderToShiprocket = async order => {
+  if (!order?.id) return { status: 'not_found' };
+  let providerResult = null;
   try {
-    return await createShiprocketOrder(order, { supabase, retry, force });
-  } catch (error) {
-    const errorMessage = getShiprocketErrorMessage(error);
+    const { data: claim, error: claimError } = await supabase.rpc(
+      'claim_shiprocket_sync',
+      { p_order_id: order.id }
+    );
+    if (claimError) throw claimError;
+    if (claim?.status !== 'claimed') return claim || { status: 'failed' };
+
+    const result = await createShiprocketOrder(claim.order);
+    providerResult = result;
     const { error: saveError } = await supabase.from('orders')
       .update({
-        shiprocket_status: 'reconciliation_required',
-        shiprocket_error: errorMessage,
-        shiprocket_next_retry_at: new Date(Date.now() + 2 * 60_000).toISOString(),
+        shiprocket_status: 'created',
+        shiprocket_order_id: result.orderId,
+        shiprocket_shipment_id: result.shipmentId,
+        shiprocket_awb: result.awb,
+        shiprocket_courier: result.courier,
+        shiprocket_tracking_url: result.trackingUrl,
+        shiprocket_label_url: result.labelUrl,
+        shiprocket_error: null,
+        shiprocket_next_retry_at: null,
         updated_at: new Date().toISOString()
       })
       .eq('id', order.id)
-      .is('shiprocket_order_id', null)
-      .in('shiprocket_status', ['not_created', 'not_configured', 'failed']);
+      .eq('shiprocket_status', 'processing');
+    if (saveError) throw saveError;
+    return result;
+  } catch (error) {
+    const message = getShiprocketErrorMessage(error);
+    const partial = error?.partial || providerResult || {};
+    const { error: saveError } = await supabase.from('orders')
+      .update({
+        shiprocket_status: 'failed',
+        shiprocket_order_id: partial.orderId || null,
+        shiprocket_shipment_id: partial.shipmentId || null,
+        shiprocket_awb: partial.awb || null,
+        shiprocket_courier: partial.courier || null,
+        shiprocket_tracking_url: partial.trackingUrl || null,
+        shiprocket_label_url: partial.labelUrl || null,
+        shiprocket_error: message,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', order.id)
+      .eq('shiprocket_status', 'processing');
     if (saveError) {
-      console.error(`Could not save Shiprocket invocation failure for ${order.id}:`, saveError.message);
+      console.error(`Could not save Shiprocket failure for ${order.id}:`, saveError.message);
     }
-    console.error(`Shiprocket Edge Function invocation failed for ${order.id}: ${errorMessage}`);
-    return { status: 'reconciliation_required', error: errorMessage };
+    console.error(`Shiprocket synchronization failed for ${order.id}: ${message}`);
+    return {
+      status: 'failed',
+      error: message,
+      orderId: partial.orderId || null,
+      shipmentId: partial.shipmentId || null,
+      awb: partial.awb || null,
+      courier: partial.courier || null,
+      trackingUrl: partial.trackingUrl || null,
+      labelUrl: partial.labelUrl || null
+    };
   }
+};
+
+const isOnlinePaymentVerified = (order) => {
+  if ((order.payment_method || 'cod') !== 'online') return true;
+  return hasPayuPaymentConfirmation(order);
 };
 
 const sanitizeAttributionTouch = (touch) => {
@@ -3248,42 +3224,13 @@ const markPayuOrderVerified = async (order, transaction) => {
   if (!updatedOrder) throw new Error('PayU confirmation returned no order');
   if (confirmation.updated) {
     void sendMetaPurchaseEvent(updatedOrder);
-    dispatchStatusEmail('order', 'Confirmed', updatedOrder);
-  }
-  const shiprocketStatus = updatedOrder.shiprocket_status || 'not_created';
-  if (['not_created', 'not_configured'].includes(shiprocketStatus)) {
-    const shippingSync = await syncOrderToShiprocket(updatedOrder, {
-      retry: shiprocketStatus === 'not_configured'
-    });
-    updatedOrder.shiprocket_status = shippingSync.status;
-    updatedOrder.shiprocket_order_id = shippingSync.orderId || null;
-    updatedOrder.shiprocket_shipment_id = shippingSync.shipmentId || null;
-    updatedOrder.shiprocket_awb = shippingSync.awb || updatedOrder.shiprocket_awb || null;
-    updatedOrder.shiprocket_courier = shippingSync.courier || updatedOrder.shiprocket_courier || null;
-    updatedOrder.shiprocket_tracking_url = shippingSync.trackingUrl || updatedOrder.shiprocket_tracking_url || null;
-    updatedOrder.shiprocket_error = shippingSync.error || null;
+    dispatchStatusEmail('order', 'Payment Verified', updatedOrder);
   }
   return { order: updatedOrder };
 };
 
 const verifyAndUpdatePayuOrder = async (order) => {
   if (isOnlinePaymentVerified(order)) {
-    const shiprocketStatus = order.shiprocket_status || 'not_created';
-    if (['not_created', 'not_configured'].includes(shiprocketStatus)) {
-      const shippingSync = await syncOrderToShiprocket(order, {
-        retry: shiprocketStatus === 'not_configured'
-      });
-      order = {
-        ...order,
-        shiprocket_status: shippingSync.status,
-        shiprocket_order_id: shippingSync.orderId || null,
-        shiprocket_shipment_id: shippingSync.shipmentId || null,
-        shiprocket_awb: shippingSync.awb || null,
-        shiprocket_courier: shippingSync.courier || null,
-        shiprocket_tracking_url: shippingSync.trackingUrl || null,
-        shiprocket_error: shippingSync.error || null
-      };
-    }
     return { verified: true, order };
   }
 
@@ -3303,8 +3250,6 @@ const verifyAndUpdatePayuOrder = async (order) => {
 
 const FULFILLMENT_RECONCILIATION_INTERVAL_MS = 5 * 60 * 1000;
 const PAYU_AUTO_VERIFY_BATCH_SIZE = 20;
-const FULFILLMENT_SYNC_PAGE_SIZE = 500;
-const SHIPROCKET_AUTO_SYNC_BATCH_SIZE = 50;
 const FULFILLMENT_SYNC_CONCURRENCY = 3;
 let fulfillmentReconciliationRunning = false;
 
@@ -3346,64 +3291,6 @@ const reconcilePendingPayuOrders = async () => {
   }));
 };
 
-const getPendingShiprocketOrders = async () => {
-  const orders = [];
-  let offset = 0;
-  let totalOrders = null;
-  while (orders.length < SHIPROCKET_AUTO_SYNC_BATCH_SIZE &&
-      (totalOrders === null || offset < totalOrders)) {
-    const { data, count, error } = await supabase.from('orders')
-      .select(
-        'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id, shiprocket_awb, shiprocket_error, shiprocket_attempt_count, shiprocket_last_attempt_at, shiprocket_next_retry_at',
-        { count: 'exact' }
-      )
-      .in('status', ['Pending', 'Payment Verified', 'Confirmed'])
-      .in('shiprocket_status', [
-        'not_created', 'not_configured', 'failed', 'reconciliation_required', 'created', 'processing'
-      ])
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true })
-      .range(offset, offset + FULFILLMENT_SYNC_PAGE_SIZE - 1);
-    if (error) throw error;
-    if (totalOrders === null) totalOrders = count || 0;
-    if (!data?.length) break;
-    orders.push(...data.filter(order =>
-      isAutoShiprocketSyncCandidate(order, isOnlinePaymentVerified(order))
-    ));
-    if (orders.length >= SHIPROCKET_AUTO_SYNC_BATCH_SIZE) break;
-    offset += data.length;
-  }
-
-  return orders.slice(0, SHIPROCKET_AUTO_SYNC_BATCH_SIZE);
-};
-
-const reconcilePendingShiprocketOrders = async () => {
-  const eligibleOrders = await getPendingShiprocketOrders();
-  let nextIndex = 0;
-  const workerCount = Math.min(FULFILLMENT_SYNC_CONCURRENCY, eligibleOrders.length);
-  const results = new Array(eligibleOrders.length);
-  await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (nextIndex < eligibleOrders.length) {
-      const index = nextIndex++;
-      const order = eligibleOrders[index];
-      try {
-        results[index] = await syncOrderToShiprocket(order, { retry: true });
-      } catch (error) {
-        console.error(`Background Shiprocket sync failed for ${order.id}:`, error.message);
-        results[index] = { status: 'failed' };
-      }
-    }
-  }));
-
-  const createdCount = results.filter(result => result?.status === 'created').length;
-  const failedCount = results.filter(result => result?.status === 'failed').length;
-  if (eligibleOrders.length) {
-    console.log(
-      `Background Shiprocket sync checked ${eligibleOrders.length} orders; created ${createdCount}, failed ${failedCount}`
-    );
-  }
-};
-
 const reconcileFulfillmentOrders = async () => {
   if (fulfillmentReconciliationRunning) return;
   fulfillmentReconciliationRunning = true;
@@ -3412,11 +3299,6 @@ const reconcileFulfillmentOrders = async () => {
       await reconcilePendingPayuOrders();
     } catch (error) {
       console.error('Background PayU reconciliation failed:', error.message);
-    }
-    try {
-      await reconcilePendingShiprocketOrders();
-    } catch (error) {
-      console.error('Background Shiprocket reconciliation failed:', error.message);
     }
   } finally {
     fulfillmentReconciliationRunning = false;
@@ -3481,9 +3363,6 @@ const handlePayuCallback = async (req, res) => {
     }
 
     if (isOnlinePaymentVerified(order)) {
-      if ((order.shiprocket_status || 'not_created') === 'not_created') {
-        await syncOrderToShiprocket(order);
-      }
       return res.redirect(payuReturnUrl(order, { payment: 'success', txnid }));
     }
     if (order.status === 'Payment Failed') {
@@ -3717,7 +3596,9 @@ app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) =
       });
     }
 
-    const initialStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Confirmed';
+    const initialStatus = paymentMethod === 'online'
+      ? 'Payment Verification Pending'
+      : 'Pending';
     const alternatePhone = normalizeIndianPhone(delivery.alternatePhone);
 
     const orderData = {
@@ -3773,20 +3654,18 @@ app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) =
     let order = creation?.order;
     if (!order) throw new Error('Order creation transaction returned no order');
 
-    if (paymentMethod === 'cod' &&
-        (creation.created || (order.shiprocket_status || 'not_created') === 'not_created')) {
-      const shippingSync = await syncOrderToShiprocket(order);
-      order = {
-        ...order,
-        shiprocket_status: shippingSync.status,
-        shiprocket_order_id: shippingSync.orderId || order.shiprocket_order_id || null,
-        shiprocket_shipment_id: shippingSync.shipmentId || order.shiprocket_shipment_id || null,
-        shiprocket_awb: shippingSync.awb || order.shiprocket_awb || null,
-        shiprocket_courier: shippingSync.courier || order.shiprocket_courier || null,
-        shiprocket_tracking_url: shippingSync.trackingUrl || order.shiprocket_tracking_url || null,
-        shiprocket_error: shippingSync.error || null
-      };
-    }
+    const shippingSync = await syncOrderToShiprocket(order);
+    order = {
+      ...order,
+      shiprocket_status: shippingSync.status,
+      shiprocket_order_id: shippingSync.orderId || null,
+      shiprocket_shipment_id: shippingSync.shipmentId || null,
+      shiprocket_awb: shippingSync.awb || null,
+      shiprocket_courier: shippingSync.courier || null,
+      shiprocket_tracking_url: shippingSync.trackingUrl || null,
+      shiprocket_label_url: shippingSync.labelUrl || null,
+      shiprocket_error: shippingSync.error || null
+    };
 
     if (userId) {
       await supabase.from('carts').update({
@@ -3879,55 +3758,53 @@ app.get('/api/guest/orders/:id', guestOrderRateLimit, noStore, async (req, res) 
   }
 });
 
-app.get('/api/orders/:id/invoice', requireAuth, async (req, res) => {
+app.post('/api/fulfillment-events', async (req, res) => {
   try {
-    const { data: order, error: orderError } = await supabase
-      .from('orders')
-      .select('*')
-      .eq('id', req.params.id)
-      .maybeSingle();
-
-    if (orderError) throw orderError;
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-
-    let authorized = order.user_id === req.userId;
-    if (!authorized) {
-      const { data: admin, error: adminError } = await supabase
-        .from('admins')
-        .select('id')
-        .eq('id', req.userId)
-        .maybeSingle();
-      if (adminError) throw adminError;
-      authorized = Boolean(admin);
+    const configuredToken = process.env.SHIPROCKET_WEBHOOK_TOKEN || '';
+    if (!configuredToken) {
+      return res.status(503).json({ success: false, message: 'Fulfillment webhook is not configured' });
     }
-    if (!authorized) {
-      const { data: user, error: userError } = await supabase
-        .from('users')
-        .select('role')
-        .eq('id', req.userId)
-        .maybeSingle();
-      if (userError) throw userError;
-      authorized = user?.role === 'admin';
-    }
-    if (!authorized) return res.status(403).json({ success: false, message: 'Unauthorized' });
-
-    const delivered = order.status === 'Delivered' ||
-      (Array.isArray(order.status_history) && order.status_history.some(event => event?.status === 'Delivered'));
-    if (!delivered) {
-      return res.status(409).json({ success: false, message: 'Invoice is available after delivery' });
+    if (!isValidShiprocketWebhookToken(req.get('x-api-key') || '', configuredToken)) {
+      return res.status(401).json({ success: false, message: 'Unauthorized webhook request' });
     }
 
-    const invoice = await generateInvoicePdf(order);
-    const fileId = String(order.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(-36);
-    res.set({
-      'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="VELQRA-invoice-${fileId}.pdf"`,
-      'Cache-Control': 'private, no-store'
+    const event = normalizeShiprocketWebhook(req.body);
+    if (!event) {
+      return res.status(400).json({ success: false, message: 'Invalid fulfillment event' });
+    }
+    const eventId = getShiprocketWebhookEventId(event);
+    const trackingUrl = event.awb
+      ? `https://shiprocket.co/tracking/${encodeURIComponent(event.awb)}`
+      : null;
+    const { data: processedEvent, error: processError } = await supabase.rpc(
+      'process_shiprocket_webhook',
+      {
+        p_event_id: eventId,
+        p_order_id: event.orderId,
+        p_shiprocket_order_id: event.shiprocketOrderId,
+        p_status: event.status,
+        p_awb: event.awb,
+        p_courier: event.courier,
+        p_tracking_url: trackingUrl
+      }
+    );
+    if (processError) throw processError;
+
+    if (processedEvent?.status === 'updated' && processedEvent.statusChanged) {
+      const { data: updatedOrder, error: orderError } = await supabase.from('orders')
+        .select('*').eq('id', event.orderId).maybeSingle();
+      if (orderError) throw orderError;
+      if (updatedOrder) dispatchStatusEmail('order', processedEvent.orderStatus, updatedOrder);
+    }
+    res.json({
+      success: true,
+      status: processedEvent?.status || 'ignored',
+      orderStatus: processedEvent?.orderStatus || null,
+      shiprocketTrackingStatus: event.status
     });
-    res.send(invoice);
   } catch (error) {
-    console.error('Invoice generation error:', error.code || error.message);
-    res.status(500).json({ success: false, message: 'Could not generate invoice' });
+    console.error('Fulfillment webhook processing failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not process fulfillment event' });
   }
 });
 
@@ -3955,6 +3832,12 @@ app.get('/api/orders/:id/tracking', requireAuth, async (req, res) => {
             tracking: {
               orderId: order.id, currentStatus: order.status, createdAt: order.created_at,
               items: order.items, total: order.total, delivery: order.delivery,
+              shiprocketStatus: order.shiprocket_status || 'not_created',
+              shiprocketTrackingStatus: order.shiprocket_tracking_status || null,
+              shiprocketAwb: order.shiprocket_awb || null,
+              shiprocketCourier: order.shiprocket_courier || null,
+              shiprocketTrackingUrl: order.shiprocket_tracking_url || null,
+              shiprocketLabelUrl: order.shiprocket_label_url || null,
               timeline, statusHistory: order.status_history || []
             }
           });
@@ -3967,56 +3850,6 @@ app.get('/api/orders/:id/tracking', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/fulfillment-events', async (req, res) => {
-  try {
-    const configuredToken = process.env.SHIPROCKET_WEBHOOK_TOKEN || '';
-    if (!configuredToken) {
-      return res.status(503).json({ success: false, message: 'Fulfillment webhook is not configured' });
-    }
-    if (!isValidShiprocketWebhookToken(req.get('x-api-key') || '', configuredToken)) {
-      return res.status(401).json({ success: false, message: 'Unauthorized webhook request' });
-    }
-
-    const event = normalizeShiprocketWebhook(req.body);
-    if (!event) {
-      return res.status(400).json({ success: false, message: 'Invalid fulfillment event' });
-    }
-
-    const eventId = getShiprocketWebhookEventId(event);
-    const trackingUrl = event.awb
-      ? `https://shiprocket.co/tracking/${encodeURIComponent(event.awb)}`
-      : null;
-    const { data: processedEvent, error: processError } = await supabase.rpc(
-      'process_shiprocket_webhook',
-      {
-        p_event_id: eventId,
-        p_order_id: event.orderId,
-        p_shiprocket_order_id: event.shiprocketOrderId,
-        p_status: event.status,
-        p_awb: event.awb,
-        p_courier: event.courier,
-        p_tracking_url: trackingUrl
-      }
-    );
-    if (processError) throw processError;
-    if (processedEvent?.status === 'updated' && processedEvent.statusChanged) {
-      const { data: updatedOrder, error: orderError } = await supabase.from('orders')
-        .select('*').eq('id', event.orderId).maybeSingle();
-      if (orderError) throw orderError;
-      if (updatedOrder) dispatchStatusEmail('order', processedEvent.orderStatus, updatedOrder);
-    }
-    res.json({
-      success: true,
-      status: processedEvent?.status || 'ignored',
-      orderStatus: processedEvent?.orderStatus || null,
-      shiprocketTrackingStatus: event.status
-    });
-  } catch (error) {
-    console.error('Fulfillment webhook processing failed:', error.message);
-    res.status(500).json({ success: false, message: 'Could not process fulfillment event' });
-  }
-});
-
 function getOrderTimeline(order) {
   const timeline = [{
     status: 'Order Placed', description: 'Order placed successfully',
@@ -4024,7 +3857,7 @@ function getOrderTimeline(order) {
   }];
 
   if (order.payment_method === 'online') {
-    const verified = ['Payment Verified', 'Confirmed', 'Shipped', 'Delivered', 'Return Requested'].includes(order.status);
+    const verified = ['Payment Verified', 'Shipped', 'Delivered', 'Return Requested'].includes(order.status);
     const pending = order.status === 'Payment Verification Pending';
     const failed = order.status === 'Payment Failed';                          // 👈 NEW
     timeline.push({
@@ -4045,18 +3878,16 @@ function getOrderTimeline(order) {
   }
 
   const statusMap = {
-    'Confirmed': { icon: '✅', description: 'Order confirmed' },
     'Shipped': { icon: '🚚', description: 'Order shipped' },
     'Delivered': { icon: '📦', description: 'Order delivered' }
   };
 
-  const statuses = ['Confirmed', 'Shipped', 'Delivered'];
+  const statuses = ['Shipped', 'Delivered'];
   let isCompleted = true;
   const createdDate = new Date(order.created_at);
 
   for (const status of statuses) {
     const isDone = order.status === status ||
-      (status === 'Confirmed' && ['Shipped', 'Delivered'].includes(order.status)) ||
       (status === 'Shipped' && ['Delivered'].includes(order.status));
     if (!isDone && isCompleted) isCompleted = false;
 
@@ -4067,8 +3898,7 @@ function getOrderTimeline(order) {
     }
     if (isDone && !timestamp) {
       const base = new Date(createdDate.getTime());
-      if (status === 'Confirmed') base.setHours(base.getHours() + 1);
-      else if (status === 'Shipped') base.setHours(base.getHours() + 24);
+      if (status === 'Shipped') base.setHours(base.getHours() + 24);
       else if (status === 'Delivered') base.setHours(base.getHours() + 48);
       timestamp = base.toISOString();
     }
@@ -4199,106 +4029,6 @@ app.post('/api/orders/:id/refresh-payment', optionalAuth, payuStatusRefreshRateL
   }
 });
 
-app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res) => {
-  try {
-    const { data: order, error } = await supabase.from('orders')
-      .select('*').eq('id', req.params.id).maybeSingle();
-    if (error) throw error;
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!isAdminShiprocketRetryCandidate(order, isOnlinePaymentVerified(order))) {
-      return res.status(409).json({ success: false, message: 'This order is not eligible for Shiprocket' });
-    }
-
-    const result = await syncOrderToShiprocket(order, { retry: true, force: true });
-    if (result.status === 'failed') {
-      return res.status(502).json({
-        success: false,
-        message: 'Shiprocket could not create the shipment',
-        error: result.error || null
-      });
-    }
-    if (result.status === 'not_configured') {
-      return res.status(503).json({ success: false, message: 'Shiprocket credentials are not configured' });
-    }
-    res.json({
-      success: true,
-      shiprocketStatus: result.status,
-      shiprocketOrderId: result.orderId || null,
-      shiprocketShipmentId: result.shipmentId || null,
-      shiprocketAwb: result.awb || null,
-      shiprocketCourier: result.courier || null,
-      shiprocketTrackingUrl: result.trackingUrl || null,
-      shiprocketError: result.error || null
-    });
-  } catch (error) {
-    console.error('Admin Shiprocket retry failed:', error.message);
-    res.status(500).json({ success: false, message: 'Could not retry Shiprocket order sync' });
-  }
-});
-
-app.post('/api/admin/orders/shiprocket/sync-pending', requireAdmin, async (req, res) => {
-  try {
-    const orders = [];
-    const pageSize = 500;
-    let offset = 0;
-    let totalOrders = null;
-    while (totalOrders === null || offset < totalOrders) {
-      const { data, count, error } = await supabase.from('orders')
-        .select(
-          'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id, shiprocket_awb, shiprocket_next_retry_at',
-          { count: 'exact' }
-        )
-        .order('created_at', { ascending: true })
-        .order('id', { ascending: true })
-        .range(offset, offset + pageSize - 1);
-      if (error) throw error;
-      if (totalOrders === null) totalOrders = count || 0;
-      if (!data?.length) break;
-      orders.push(...data);
-      offset += data.length;
-    }
-
-    const eligibleOrders = orders.filter(order =>
-      isAutoShiprocketSyncCandidate(order, isOnlinePaymentVerified(order))
-    );
-    const results = new Array(eligibleOrders.length);
-    let nextIndex = 0;
-    const workerCount = Math.min(3, eligibleOrders.length);
-    await Promise.all(Array.from({ length: workerCount }, async () => {
-      while (nextIndex < eligibleOrders.length) {
-        const index = nextIndex++;
-        const order = eligibleOrders[index];
-        try {
-          results[index] = await syncOrderToShiprocket(order, { retry: true });
-        } catch (error) {
-          console.error(`Shiprocket bulk sync failed for ${order.id}:`, error.message);
-          results[index] = { status: 'failed', error: getShiprocketErrorMessage(error) };
-        }
-      }
-    }));
-
-    const failedOrders = results
-      .map((result, index) => ({ result, order: eligibleOrders[index] }))
-      .filter(({ result }) => result.status === 'failed');
-    res.json({
-      success: true,
-      scannedOrders: orders.length,
-      eligibleOrders: eligibleOrders.length,
-      createdOrders: results.filter(result => result.status === 'created').length,
-      failedOrderCount: failedOrders.length,
-      failedOrders: failedOrders.slice(0, 20).map(({ result, order }) => ({
-        id: order.id,
-        error: result.error || 'Shiprocket sync failed'
-      })),
-      pendingOrders: results.filter(result => result.status === 'processing').length,
-      skippedOrders: orders.length - eligibleOrders.length
-    });
-  } catch (error) {
-    console.error('Shiprocket bulk sync failed:', error.message);
-    res.status(500).json({ success: false, message: 'Could not sync database orders to Shiprocket' });
-  }
-});
-
 app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
   try {
     const { status } = req.body;
@@ -4312,7 +4042,7 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
     const isAdmin = (user && user.role === 'admin') || admin;
     if (!isAdmin) return res.status(403).json({ success: false, message: 'Admin only' });
 
-    const validStatuses = ['Pending', 'Payment Verification Pending', 'Payment Verified', 'Payment Failed', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'];
+    const validStatuses = ['Pending', 'Payment Verification Pending', 'Payment Verified', 'Payment Failed', 'Shipped', 'Delivered', 'Cancelled'];
     if (!validStatuses.includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid status' });
     }
@@ -4320,7 +4050,7 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
     const { data: order } = await supabase.from('orders')
       .select('*').eq('id', req.params.id).single();
     if (!order) return res.status(404).json({ success: false, message: 'Not found' });
-    const paidStatuses = ['Payment Verified', 'Confirmed', 'Shipped', 'Delivered', 'Return Requested', 'Return Approved', 'Return Rejected'];
+    const paidStatuses = ['Payment Verified', 'Shipped', 'Delivered', 'Return Requested', 'Return Approved', 'Return Rejected'];
     if (order.payment_method === 'online' &&
         !isOnlinePaymentVerified(order) &&
         paidStatuses.includes(status)) {
@@ -4383,7 +4113,7 @@ app.patch('/api/orders/:id/cancel', requireAuth, async (req, res) => {
     const isOwner = order.user_id === userId;
     if (!isAdmin && !isOwner) return res.status(403).json({ success: false, message: 'Unauthorized' });
 
-    const cancellable = ['Pending', 'Payment Verification Pending', 'Payment Failed', 'Confirmed'];
+    const cancellable = ['Pending', 'Payment Verification Pending', 'Payment Failed'];
     if (!cancellable.includes(order.status)) {
       return res.status(400).json({ success: false, message: `Cannot cancel. Status: ${order.status}` });
     }
@@ -4411,7 +4141,7 @@ app.patch('/api/orders/:id/cancel', requireAuth, async (req, res) => {
 app.get('/api/delivery/dashboard', requireAuth, requireDeliveryPerson, async (req, res) => {
   try {
     const activeOrderStatuses = [
-      'Confirmed', 'Payment Verified', 'Shipped', 'Delivered',
+      'Pending', 'Payment Verified', 'Shipped', 'Delivered',
       'Return Requested', 'Return Approved', 'Return Pickup Scheduled'
     ];
     const { data: assignedOrders, error: ordersError } = await supabase
@@ -4608,67 +4338,6 @@ app.patch('/api/delivery/returns/:id/status', requireAuth, requireDeliveryPerson
   }
 });
 
-app.patch('/api/admin/orders/:id/delivery-person', requireAdmin, async (req, res) => {
-  try {
-    const driverId = req.body?.deliveryPersonId;
-    if (driverId !== null && (typeof driverId !== 'string' ||
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(driverId))) {
-      return res.status(400).json({ success: false, message: 'Choose a valid delivery account' });
-    }
-
-    const { data: order, error: lookupError } = await supabase.from('orders')
-      .select('id, status, payment_method, status_history')
-      .eq('id', req.params.id)
-      .maybeSingle();
-    if (lookupError) throw lookupError;
-    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    const assignableForDelivery = isDeliveryAssignableOrder(order, isOnlinePaymentVerified(order));
-    if (!assignableForDelivery && !['Delivered', 'Return Pickup Scheduled'].includes(order.status)) {
-      return res.status(409).json({
-        success: false,
-        message: 'Assign drivers only to confirmed, payment-verified, shipped orders or active return pickups'
-      });
-    }
-
-    if (driverId) {
-      const { data: driver, error: driverError } = await supabase.from('users')
-        .select('id')
-        .eq('id', driverId)
-        .eq('role', 'delivery')
-        .eq('is_verified', true)
-        .maybeSingle();
-      if (driverError) throw driverError;
-      if (!driver) return res.status(400).json({ success: false, message: 'Delivery account not found or inactive' });
-
-      if (!assignableForDelivery) {
-        const { data: scheduledReturn, error: returnError } = await supabase.from('return_requests')
-          .select('id')
-          .eq('order_id', order.id)
-          .eq('status', 'Pickup Scheduled')
-          .limit(1)
-          .maybeSingle();
-        if (returnError) throw returnError;
-        if (!scheduledReturn) {
-          return res.status(409).json({ success: false, message: 'This order has no scheduled return pickup' });
-        }
-      }
-    }
-
-    const { data: updated, error: updateError } = await supabase.from('orders')
-      .update({ delivery_person_id: driverId, updated_at: new Date().toISOString() })
-      .eq('id', order.id)
-      .eq('status', order.status)
-      .select('*')
-      .maybeSingle();
-    if (updateError) throw updateError;
-    if (!updated) return res.status(409).json({ success: false, message: 'Order changed; refresh and try again' });
-    res.json({ success: true, order: formatOrder(updated) });
-  } catch (error) {
-    console.error('Delivery assignment error:', error.code || 'database error');
-    res.status(500).json({ success: false, message: 'Could not assign delivery person' });
-  }
-});
-
 app.get('/api/admin/orders', requireAdmin, async (req, res) => {
   try {
     const token = req.headers.authorization?.split(' ')[1];
@@ -4703,7 +4372,7 @@ app.get('/api/admin/orders', requireAdmin, async (req, res) => {
     if (countsError) return res.status(500).json({ success: false, message: 'Unable to load order counts' });
     const counts = {
       all: 0, Pending: 0, 'Payment Verification Pending': 0,
-      'Payment Verified': 0, 'Payment Failed': 0, Confirmed: 0, Shipped: 0, Delivered: 0, Cancelled: 0
+      'Payment Verified': 0, 'Payment Failed': 0, Shipped: 0, Delivered: 0, Cancelled: 0
     };
     if (statusCounts) {
       statusCounts.filter(isAdminOrderVisible).forEach(item => {
@@ -4714,10 +4383,7 @@ app.get('/api/admin/orders', requireAdmin, async (req, res) => {
 
     res.json({
       success: true,
-      orders: orders.map(order => ({
-        ...formatOrder(order, true),
-        shiprocketError: order.shiprocket_error || null
-      })),
+      orders: orders.map(order => formatOrder(order, true)),
       pagination: {
         page: parsedPage, limit: parsedLimit,
         total: visibleOrders.length, pages: Math.ceil(visibleOrders.length / parsedLimit)
